@@ -54,7 +54,7 @@
 Подключитесь к серверу по SSH и выполните:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.6/scripts/3x-ui.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.7/scripts/3x-ui.sh)
 ```
 
 Если запускаете в терминале, скрипт спросит, под какой сайт маскировать сервер:
@@ -124,7 +124,7 @@ MTProto в режиме «всё на 443»: верный порт в ссылк
 и не занят ли порт 443 чужим сайтом (предложит отключить его автоматически):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.6/scripts/kit-cascade.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.7/scripts/kit-cascade.sh)
 ```
 
 Или вручную. На **зарубежном** сервере:
@@ -152,6 +152,11 @@ kit cascade off              # выключить, трафик снова на�
 Раздельная маршрутизация: домены `.ru`, `.su` и `.рф` идут напрямую с входного сервера, минуя каскад —
 российские сервисы (банки, госуслуги, стриминги) видят российский IP и не режут доступ.
 Весь остальной трафик выходит через зарубежный сервер.
+
+Свои домены добавляются туда же командой `kit net direct add example.com` (убрать: `del`, список: `kit net direct`).
+Это нужно для российских сервисов вне зон .ru/.su/.рф (например, `.online`, `.ru.net`): они получают российский IP
+и не ездят через зарубежный сервер — быстрее и без лишних блокировок. Список хранится в `/etc/kit/direct-domains`
+и переживает выключение/включение каскада. Домен покрывает и все свои поддомены.
 
 ## Дополнительные пользователи
 
@@ -199,7 +204,7 @@ kit version           # версии kit, панели и ядра, включе
 Сервер ставили версией 1.0? В ней команды `kit update` ещё нет, поэтому один раз:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.6/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
+curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.7/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
 ```
 
 Дальше обновления будут приходить сами.
@@ -323,7 +328,7 @@ bash 3x-ui.sh --restore /root/kit-backup-ДАТА.tar.gz -y
 
 | Параметр | Что делает |
 |---|---|
-| `--protocols reality,hy2,ws` | только выбранные протоколы; `minimal` – только REALITY |
+| `--protocols reality,hy2,ws` | только выбранные протоколы; `minimal` – только REALITY; `all` – полный набор. Без параметра – рекомендуемые REALITY + Hysteria2 + XHTTP + VLESS-WS |
 | `--port 8443` | порт REALITY (TCP) и Hysteria2 (UDP) вместо 443 |
 | `--cert fullchain.pem --key privkey.pem --host домен` | свой сертификат, например для домена |
 | `--sni www.samsung.com` | чужой сайт для маскировки REALITY |

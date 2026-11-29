@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.5.6"
+KIT_VERSION="1.5.7"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -2932,143 +2932,6 @@ net_fp() { # отпечаток
 
 
 
-# ---------- watch: монитор доступности сервера из РФ с алертами в Telegram ----------
-# Смысл: когда ТСПУ заблокирует IP, сервер об этом не узнает — локально он жив.
-# Смотрим снаружи через российские ноды check-host.net: если сервер жив локально,
-# но из РФ к нему никто не достукивается — похоже на блокировку, шлём алерт.
-WATCH_ENV=/etc/kit/watch.env
-WATCH_STATE=/etc/kit/watch.state
-WATCH_LOG=/var/log/kit-watch.log
-
-watch_tg() { # текст — отправка в Telegram, если настроен; всегда пишет в лог
-  local text=$1
-  printf '%s %s\n' "$(date '+%F %T')" "$text" >>"$WATCH_LOG"
-  [[ -n ${TG_TOKEN:-} && -n ${TG_CHAT:-} ]] || return 0
-  curl -fsS -m 15 -o /dev/null -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-    --data-urlencode "chat_id=$TG_CHAT" --data-urlencode "text=$text" 2>/dev/null \
-    || echo "$(date '+%F %T') telegram: не удалось отправить" >>"$WATCH_LOG"
-}
-
-# Один раунд проверки. Возвращает: ok (жив), blocked (похоже на блокировку), down (не слушает сам).
-watch_probe() {
-  ss -ltn 2>/dev/null | grep -q ':443 ' || { echo down; return; }
-  local pub rid resp res
-  pub=$(curl -fsS -4 -m 8 ifconfig.me 2>/dev/null) || { echo unknown; return; }
-  resp=$(curl -fsS -m 15 -H 'Accept: application/json' \
-    "https://check-host.net/check-tcp?host=${pub}:443&node=ru1.node.check-host.net&node=ru3.node.check-host.net" 2>/dev/null)
-  rid=$(jq -r '.request_id // empty' <<<"$resp" 2>/dev/null)
-  [[ -n $rid ]] || { echo unknown; return; }
-  # Результаты нод приходят не сразу: опрашиваем, пока обе не ответят (иначе ложный "blocked").
-  local i
-  for i in 1 2 3 4 5; do
-    sleep 5
-    res=$(curl -fsS -m 15 -H 'Accept: application/json' "https://check-host.net/check-result/$rid" 2>/dev/null)
-    [[ -n $res ]] || continue
-    jq -e '[keys_unsorted[] | select(startswith("ru"))] | length >= 1' <<<"$res" >/dev/null 2>&1       && jq -e '[.[] | select(type == "array" and length > 0)] | length >= 2' <<<"$res" >/dev/null 2>&1 && break
-  done
-  [[ -n $res ]] || { echo unknown; return; }
-  # Обе ноды должны ответить; ответила одна — раунд недостоверен, пропускаем.
-  jq -e '[.[] | select(type == "array" and length > 0)] | length >= 2' <<<"$res" >/dev/null 2>&1 || { echo unknown; return; }
-  # Успешный TCP-коннект — объект с полем time. Есть хоть один — сервер жив из РФ.
-  if jq -e '[.. | objects | .time? // empty] | length > 0' <<<"$res" >/dev/null 2>&1; then echo ok; else echo blocked; fi
-}
-
-watch_run() {
-  [[ -f $WATCH_ENV ]] && . "$WATCH_ENV"
-  local verdict fails incident
-  verdict=$(watch_probe)
-  fails=$(grep -oP '(?<=^fails=)\d+' "$WATCH_STATE" 2>/dev/null || echo 0)
-  incident=$(grep -oP '(?<=^incident=)\d+' "$WATCH_STATE" 2>/dev/null || echo 0)
-  case $verdict in
-    ok)
-      if [[ $incident == 1 ]]; then
-        watch_tg "✅ Входной сервер $(curl -fsS -4 -m 8 ifconfig.me 2>/dev/null) снова доступен из РФ."
-      fi
-      printf 'fails=0\nincident=0\n' >"$WATCH_STATE" ;;
-    blocked | down)
-      fails=$((fails + 1))
-      printf 'fails=%s\nincident=%s\n' "$fails" "$incident" >"$WATCH_STATE"
-      # антифлап: два подряд плохих раунда, чтобы не кричать из-за сбоя самих нод мониторинга
-      if ((fails >= 2 && incident == 0)); then
-        local ip; ip=$(curl -fsS -4 -m 8 ifconfig.me 2>/dev/null || echo '?')
-        if [[ $verdict == blocked ]]; then
-          watch_tg "⚠️ Входной сервер $ip недоступен из РФ при живом сервисе — похоже на блокировку ТСПУ. Что делать: manuals/cascade-recovery.md (новый VPS → мастер каскада → обновить подписку)."
-        else
-          watch_tg "⚠️ Входной сервер $ip: порт 443 не слушается — nginx/xray упали или сервер перезагружается. Проверьте: systemctl status nginx x-ui."
-        fi
-        printf 'fails=%s\nincident=1\n' "$fails" >"$WATCH_STATE"
-      fi ;;
-    unknown) : ;; # check-host/ifconfig не ответили — пропускаем раунд молча
-  esac
-}
-
-cmd_watch() {
-  local sub=${1:-status}
-  case $sub in
-    on)
-      local token=${2:-} chat=${3:-}
-      if [[ -z $token ]]; then
-        echo "Нужен бот в Telegram: напишите @BotFather → /newbot, получите токен."
-        echo "chat id узнаётся так: напишите боту любое сообщение, затем откройте"
-        echo "  https://api.telegram.org/bot<токен>/getUpdates — там будет chat.id"
-        read -r -p "Токен бота (Enter — без телеграма, только локальный лог): " token </dev/tty || exit 0
-        [[ -n $token ]] && read -r -p "Chat id: " chat </dev/tty
-      fi
-      {
-        [[ -n $token ]] && printf 'TG_TOKEN=%q\nTG_CHAT=%q\n' "$token" "$chat"
-      } >"$WATCH_ENV"; chmod 600 "$WATCH_ENV"
-      cat >/etc/systemd/system/kit-watch.service <<UNIT
-[Unit]
-Description=3X-UI KIT: монитор доступности сервера из РФ
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/kit watch run
-StandardOutput=append:$WATCH_LOG
-StandardError=append:$WATCH_LOG
-UNIT
-      cat >/etc/systemd/system/kit-watch.timer <<'UNIT'
-[Unit]
-Description=3X-UI KIT: проверка доступности из РФ каждые 10 минут
-
-[Timer]
-OnCalendar=*:0/10
-RandomizedDelaySec=90
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-UNIT
-      systemctl daemon-reload
-      systemctl enable --now kit-watch.timer >/dev/null 2>&1
-      ok "Монитор включён: проверка каждые 10 минут из российских нод check-host.net."
-      [[ -n $token ]] && { . "$WATCH_ENV"; watch_tg "📡 Монитор доступности включён на этом сервере. Если IP заблокируют — узнаете здесь первым."; say "Тестовое сообщение отправлено в Telegram — проверьте."; }
-      say "Выключить: kit watch off · статус: kit watch status" ;;
-    off)
-      systemctl disable --now kit-watch.timer >/dev/null 2>&1 || true
-      rm -f /etc/systemd/system/kit-watch.timer /etc/systemd/system/kit-watch.service
-      systemctl daemon-reload
-      ok "Монитор выключен." ;;
-    run) watch_run ;;
-    test)
-      [[ -f $WATCH_ENV ]] && . "$WATCH_ENV"
-      [[ -n ${TG_TOKEN:-} ]] || die "Telegram не настроен: kit watch on"
-      watch_tg "📡 Тест: монитор доступности работает."
-      ok "Тестовое сообщение отправлено." ;;
-    status)
-      if systemctl is-active -q kit-watch.timer 2>/dev/null; then
-        say "Монитор ${G}включён${N}: проверка каждые 10 минут."
-        [[ -f $WATCH_STATE ]] && say "Состояние: $(tr '\n' ' ' <"$WATCH_STATE")"
-        [[ -f $WATCH_LOG ]] && { say "Последние события:"; tail -3 "$WATCH_LOG" | sed 's/^/  /'; }
-      else
-        say "Монитор выключен. Включить: kit watch on (понадобится бот @BotFather — необязателен)."
-      fi ;;
-    *) die "kit watch [on | off | status | run | test]" ;;
-  esac
-}
-
 # ---------- каскад: входной сервер → зарубежный ----------
 
 # Шаблон Xray хранится в панели (xrayTemplateConfig) и переживает правки подключений:
@@ -3108,27 +2971,84 @@ print(json.dumps({"tag": "cascade", "protocol": "vless",
 PY
 }
 
-# Правило раздельной маршрутизации: .ru/.su/.рф (punycode xn--p1ai) идут напрямую, минуя каскад.
-# Российские сервисы видят российский IP входного сервера и не режут скорость/доступ.
+# Правило раздельной маршрутизации: .ru/.su/.рф (punycode xn--p1ai) и свои домены из /etc/kit/direct-domains
+# идут напрямую, минуя каскад. Российские сервисы видят российский IP входного сервера и не режут скорость/доступ.
 # Префикс domain: обязателен: голая строка "ru" в Xray — substring-матч и ловит ложные срабатывания (truth.social, kruxample.com).
-cascade_ru_rule() { printf '%s' '{"type":"field","domain":["domain:ru","domain:su","domain:xn--p1ai"],"outboundTag":"direct"}'; }
+DIRECT_DOMAINS_FILE=/etc/kit/direct-domains
+
+cascade_ru_rule() {
+  local extra='[]'
+  if [[ -f $DIRECT_DOMAINS_FILE ]]; then
+    extra=$(grep -vE '^\s*(#|$)' "$DIRECT_DOMAINS_FILE" 2>/dev/null | awk '{print "domain:"$1}' | jq -R . | jq -sc .)
+    [[ -n $extra && $extra != '[]' ]] || extra='[]'
+  fi
+  jq -nc --argjson extra "$extra" '{type:"field", domain: (["domain:ru","domain:su","domain:xn--p1ai"] + $extra), outboundTag:"direct"}'
+}
+
+# Признак «нашего» правила в jq: outboundTag=direct и в списке доменов есть domain:ru (или голое ru из старых версий).
+# По нему правило находится и при cascade off, и при обновлении списка доменов — независимо от того, что ещё в нём лежит.
+# Чужие правила direct без domain:ru не задеваются.
+CASCADE_RULE_SIGN='(.outboundTag == "direct" and ((.domain // []) | any(. == "domain:ru" or . == "ru")))'
 
 cascade_tpl_patch() { # шаблон-json [outbound-json] – вставить/заменить cascade первым или убрать
-  local rule plain; rule=$(cascade_ru_rule)
-  # plain – вариант правила без префиксов domain: из промежуточных версий: удаляем и его, чтобы не остался substring-матч.
-  plain='{"type":"field","domain":["ru","su","xn--p1ai"],"outboundTag":"direct"}'
+  local rule; rule=$(cascade_ru_rule)
   if [[ -n ${2:-} ]]; then
-    jq -c --argjson ob "$2" --argjson rule "$rule" --argjson plain "$plain" '
+    jq -c --argjson ob "$2" --argjson rule "$rule" '
       .outbounds = [$ob] + [.outbounds[] | select(.tag != "cascade")]
-      | .routing.rules = [$rule] + [(.routing.rules // [])[] | select(. != $rule and . != $plain)]' <<<"$1"
+      | .routing.rules = [$rule] + [(.routing.rules // [])[] | select('"$CASCADE_RULE_SIGN"' | not)]' <<<"$1"
   else
-    jq -c --argjson rule "$rule" --argjson plain "$plain" '
+    jq -c '
       .outbounds = [.outbounds[] | select(.tag != "cascade")]
-      | .routing.rules = [(.routing.rules // [])[] | select(. != $rule and . != $plain)]' <<<"$1"
+      | .routing.rules = [(.routing.rules // [])[] | select('"$CASCADE_RULE_SIGN"' | not)]' <<<"$1"
   fi
 }
 
 cascade_state() { xray_tpl_get | jq -c '.xraySetting.outbounds[] | select(.tag == "cascade") | {address: .settings.vnext[0].address, port: .settings.vnext[0].port}' 2>/dev/null | head -1; }
+
+# Свои домены в раздельной маршрутизации: хранятся в /etc/kit/direct-domains (по одному на строку, # — комментарий).
+# Подхватываются штатным cascade_ru_rule при любом cascade on/off, поэтому переживают перенастройку каскада.
+net_direct() {
+  local sub=${1:-list} dom
+  case $sub in
+    add)
+      dom=${2,,}
+      [[ $dom =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]         || die "Нужен домен: kit net direct add example.com"
+      install -d -m 755 /etc/kit; touch "$DIRECT_DOMAINS_FILE"; chmod 600 "$DIRECT_DOMAINS_FILE"
+      grep -qxF "$dom" "$DIRECT_DOMAINS_FILE" 2>/dev/null && { say "$dom уже в списке."; return 0; }
+      echo "$dom" >>"$DIRECT_DOMAINS_FILE"
+      direct_apply
+      say "$dom теперь идёт напрямую (минуя каскад). Клиентам ничего менять не нужно." ;;
+    del)
+      dom=${2,,}
+      [[ -f $DIRECT_DOMAINS_FILE ]] && grep -qxF "$dom" "$DIRECT_DOMAINS_FILE" 2>/dev/null         || die "$dom нет в списке (смотрите: kit net direct)"
+      local tmp; tmp=$(mktemp)
+      grep -vxF "$dom" "$DIRECT_DOMAINS_FILE" >"$tmp" 2>/dev/null; install -m 600 "$tmp" "$DIRECT_DOMAINS_FILE"; rm -f "$tmp"
+      direct_apply
+      say "$dom убран: снова идёт через каскад." ;;
+    list | "")
+      if [[ -s $DIRECT_DOMAINS_FILE ]]; then
+        say "Свои домены напрямую (дополнительно к .ru/.su/.рф):"
+        grep -vE '^\s*(#|$)' "$DIRECT_DOMAINS_FILE" | sed 's/^/  /'
+      else
+        say "Своих доменов нет. Напрямую идут только .ru/.su/.рф."
+      fi
+      say "${D}Добавить: kit net direct add example.com · убрать: kit net direct del example.com${N}" ;;
+    *) die "kit net direct [add домен | del домен]" ;;
+  esac
+}
+
+# Живое применение: пересобирает правило в шаблоне Xray по текущему файлу. Работает и при выключенном
+# каскаде — тогда правило просто безвредно (трафик и так весь прямой).
+direct_apply() {
+  local tpl patched turl
+  tpl=$(xray_tpl_get | jq -c '.xraySetting') || die "Панель не отдала шаблон Xray."
+  jq -e '.outbounds[] | select(.tag == "cascade")' <<<"$tpl" >/dev/null 2>&1     || { say "${D}Каскад выключен — домен записан и подхватится при включении каскада.${N}"; return 0; }
+  patched=$(jq -c --argjson rule "$(cascade_ru_rule)" '
+    .routing.rules = [$rule] + [(.routing.rules // [])[] | select('"$CASCADE_RULE_SIGN"' | not)]' <<<"$tpl")
+  turl=$(xray_tpl_get | jq -r '.outboundTestUrl // "https://www.google.com/generate_204"')
+  xray_tpl_put "$patched" "$turl"
+  sleep 2
+}
 
 cmd_cascade() {
   local sub=${1:-status}
@@ -3232,8 +3152,9 @@ cmd_net() {
     dns) net_dns "$@" ;;
     panel) net_panel "$@" ;;
     split) net_split "$@" ;;
+    direct) net_direct "$@" ;;
     vision) case ${1:-} in on) cmd_vision --all ;; off) cmd_vision --all off ;; *) die "kit net vision on|off" ;; esac ;;
-    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off]" ;;
+    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен]" ;;
   esac
 }
 
@@ -3670,8 +3591,6 @@ case "$cmd_key" in
   "user enforce") shift 2; cmd_enforce "$@" ;;
   "user vision") shift 2; cmd_vision "$@" ;;
   "cascade "*) shift; cmd_cascade "$@" ;;
-  "watch "*) shift; cmd_watch "$@" ;;
-  "watch") cmd_watch ;;
   "net ") shift; cmd_net; update_hint ;;
   "net "*) shift; cmd_net "$@" ;;
   "sni rotate") shift 2; sni_rotate "$@" ;;

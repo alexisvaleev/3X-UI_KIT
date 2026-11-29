@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.11.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-11-26).
 XUI_INSTALL_SHA256="9684bae4f769b2127fcceceb4f200045657381311867529e6ba76c6b58e2825d"
-KIT_VERSION="1.5.6"
+KIT_VERSION="1.5.7"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -61,8 +61,11 @@ XUI_ENV=/etc/x-ui/install-result.env
 SNI_CANDIDATES=(dl.google.com www.amazon.com www.samsung.com www.yahoo.com)
 
 ALL_PROTOS=(reality reality2 hy2 xhttp ws trojan vmess ss tuic wg awg awg3 mtproto)
-# Стандартный набор; остальные протоколы (например, wg) отмечаются в «На выбор» или через --protocols.
-DEFAULT_PROTOS=(reality hy2 xhttp ws trojan vmess ss tuic awg awg3 mtproto)
+# Рекомендуемый набор по умолчанию: REALITY как основной и самый устойчивый, остальное – скорость и совместимость.
+# Проверенная практикой четвёрка; каждый лишний протокол – это открытый порт и след для сканеров.
+DEFAULT_PROTOS=(reality hy2 xhttp ws)
+# Полный набор (--protocols all или пункт «Все подряд» в меню) – старый стандарт, для совместимости.
+FULL_PROTOS=(reality hy2 xhttp ws trojan vmess ss tuic awg awg3 mtproto)
 declare -A PORTS=([xhttp]=8443 [ws]=2053 [trojan]=2083 [vmess]=2087 [ss]=8388 [tuic]=8444 [wg]=51820 [awg]=51821 [awg3]=51822 [mtproto]=8445)
 PROTOS=(); CREATED=(); OPEN=(); NB_ALL=()
 # Режим «всё TCP на 443»: nginx разводит по SNI и путям, подключения слушают только localhost.
@@ -303,12 +306,22 @@ choose_protocols() {
   echo
   echo "${B}Какие протоколы ставить?${N}"
   echo
-  echo "  ${B}1${N}  Стандарт     основной набор   ${G}[по умолчанию]${N}"
-  echo "  ${B}2${N}  На выбор     только нужные: сервер слабее нагружен, портов меньше"
+  echo "  ${B}1${N}  Рекомендуемый   REALITY + Hysteria2 + XHTTP + VLESS-WS   ${G}[по умолчанию]${N}"
+  echo "     ${D}VLESS+REALITY — основной: маскируется под обычный HTTPS и устойчивее всего к блокировкам,${N}"
+  echo "     ${D}остальные три — скорость (Hysteria2) и совместимость с клиентами, если REALITY не подключается${N}"
+  echo "  ${B}2${N}  Только REALITY  минимум заметности: один протокол, один порт"
+  echo "  ${B}3${N}  Все подряд      полный набор: каждый лишний протокол — открытый порт и след для сканеров"
+  echo "  ${B}4${N}  На выбор        только нужные: сервер слабее нагружен, портов меньше"
   echo "     ${D}Потом можно включить или выключить: kit → Протоколы, порты и маскировка → Выключить или включить протокол${N}"
   ask_tty "Выбор [1]: " || return 0
   REPLY=${REPLY//[[:space:]]/}
-  [[ ${REPLY%.} == 2 ]] || return 0
+  case ${REPLY%.} in
+    "" | 1) return 0 ;;
+    2) PROTOS=(reality); echo "  Ставлю: только REALITY"; return 0 ;;
+    3) PROTOS=("${FULL_PROTOS[@]}"); echo "  Ставлю полный набор: ${PROTOS[*]}"; return 0 ;;
+    4) ;;  # ниже ручной выбор
+    *) return 0 ;;
+  esac
   echo
   local i=0 e
   for e in "${names[@]}"; do
@@ -544,7 +557,7 @@ main() {
     die "3X-UI уже установлена другим способом – не трогаю её. Удалите её (x-ui uninstall) или добавьте REALITY в панели вручную."
   fi
 
-  local PORT=443 SNI="" PANEL_SSL=auto HOST="" UFW=yes NAME="admin" yes=no protos=all protos_given=no ucert="" ukey="" multi=no restore=""
+  local PORT=443 SNI="" PANEL_SSL=auto HOST="" UFW=yes NAME="admin" yes=no protos=standard protos_given=no ucert="" ukey="" multi=no restore=""
   while [[ $# -gt 0 ]]; do
     case $1 in
       --port | --sni | --panel-ssl | --host | --user | --protocols | --domain | --cert | --key | --restore | --panel-on)
@@ -602,7 +615,8 @@ main() {
     PANEL_SSL=custom
   fi
   case $protos in
-    all) PROTOS=("${DEFAULT_PROTOS[@]}") ;;
+    standard) PROTOS=("${DEFAULT_PROTOS[@]}") ;;
+    all) PROTOS=("${FULL_PROTOS[@]}") ;;
     minimal) PROTOS=(reality) ;;
     *) IFS=, read -ra PROTOS <<<"$protos"
        local x
@@ -2331,7 +2345,7 @@ usage() {
   cat <<EOF
 3X-UI со всеми протоколами одной командой
 
-  --protocols all     all (по умолчанию – основной набор), minimal (только REALITY)
+  --protocols список  standard (по умолчанию – REALITY+Hysteria2+XHTTP+VLESS-WS), all (все), minimal (только REALITY) или через запятую: reality,hy2,ws
 \1  --port 443          порт REALITY (TCP) и Hysteria2 (UDP), по умолчанию 443
   --sni сайт          чужой сайт для маскировки (по умолчанию подбирается сам)
   --domain домен      свой домен для маскировки (надёжнее): его A-запись должна вести на этот
