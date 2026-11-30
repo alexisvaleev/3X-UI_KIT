@@ -184,6 +184,124 @@ def strip_links(body, grace=None):
     return base64.b64encode(out.encode()).decode().encode() if encoded else out.encode()
 
 
+FALLBACK_FILE = os.environ.get("KIT_SUB_FALLBACK") or "/etc/kit/cascade-fallback"
+RESERVE_NAME = "Резерв · напрямую"
+FALLBACK_GROUP = "Авто + резерв"
+
+
+def load_fallback():
+    """Ссылка VLESS на прямое подключение к выходному серверу каскада (её пишет kit при cascade on) или None.
+    Это запасной путь клиентов на случай блокировки входного сервера: терминируется на зарубежном,
+    поэтому .ru-сервисы через него идут с зарубежным IP – только для аварийного использования."""
+    try:
+        with open(FALLBACK_FILE, "rb") as f:
+            raw = f.read(4097)
+    except OSError:
+        return None
+    if len(raw) > 4096:
+        return None
+    line = raw.decode("utf-8", "replace").strip().splitlines()[0].strip() if raw.strip() else ""
+    return line if line.startswith("vless://") and "security=reality" in line else None
+
+
+def parse_vless(link):
+    """vless-ссылка → (uuid, host, port, params) или None."""
+    from urllib.parse import urlparse, parse_qs
+    try:
+        u = urlparse(link)
+    except ValueError:
+        return None
+    if u.scheme != "vless" or not u.username or not u.hostname or not u.port:
+        return None
+    q = {k: v[0] for k, v in parse_qs(u.query).items()}
+    return u.username, u.hostname, u.port, q
+
+
+def fallback_renamed(link):
+    """Та же ссылка, но с именем «Резерв · напрямую» вместо служебного."""
+    from urllib.parse import quote
+    return link.split("#", 1)[0] + "#" + quote(RESERVE_NAME)
+
+
+def add_fallback_links(body):
+    """В список ссылок – резервный профиль прямого подключения к выходному серверу (если каскад включён)."""
+    link = load_fallback()
+    if not link:
+        return body
+    text = body.decode("utf-8", "replace").strip()
+    encoded = "://" not in text
+    if encoded:
+        try:
+            text = base64.b64decode(text + "=" * (-len(text) % 4)).decode("utf-8", "replace")
+        except ValueError:
+            return body
+    parts = parse_vless(link)
+    if not parts:
+        return body
+    uuid, host, port, _ = parts
+    marker = f"{uuid}@{host}:{port}"
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not any(marker in l for l in lines):
+        lines.append(fallback_renamed(link))
+    out = "\n".join(lines)
+    return base64.b64encode(out.encode()).decode().encode() if encoded else out.encode()
+
+
+def mihomo_reserve(link):
+    """Ссылка VLESS+REALITY → запись прокси для Mihomo/Clash или None."""
+    parts = parse_vless(link)
+    if not parts:
+        return None
+    uuid, host, port, q = parts
+    if q.get("security") != "reality" or q.get("type", "tcp") != "tcp":
+        return None  # резерв строим только на TCP+REALITY: это самый живучий профиль
+    p = {"name": RESERVE_NAME, "type": "vless", "server": host, "port": port, "uuid": uuid,
+         "network": "tcp", "tls": True, "udp": True, "servername": q.get("sni", ""),
+         "client-fingerprint": q.get("fp", "chrome"),
+         "reality-opts": {"public-key": q.get("pbk", ""), "short-id": q.get("sid", "")}}
+    if q.get("flow"):
+        p["flow"] = q["flow"]
+    return p
+
+
+def add_fallback(clash_yaml):
+    """Резервный прямой профиль в Clash-подписку: прокси + группа «Авто + резерв» (type fallback).
+    Группа держит основной путь первым и переключается на прямой выход, только когда входной сервер
+    перестаёт отвечать: в обычное время резерв не выбирается, и .ru-маршрутизация не страдает."""
+    link = load_fallback()
+    if not link:
+        return clash_yaml
+    proxy = mihomo_reserve(link)
+    if proxy is None:
+        return clash_yaml
+    cfg = yaml.safe_load(clash_yaml)
+    if not isinstance(cfg, dict):
+        return clash_yaml
+    allp = [p for p in cfg.get("proxies") or [] if isinstance(p, dict) and p.get("name")]
+    groups = cfg.get("proxy-groups")
+    if not allp or not isinstance(groups, list):
+        return clash_yaml
+    if any(g.get("name") == FALLBACK_GROUP for g in groups if isinstance(g, dict)):
+        return clash_yaml
+    if not any(p["name"] == RESERVE_NAME for p in allp):
+        allp.append(proxy)
+    cfg["proxies"] = allp
+    gnames = [g.get("name") for g in groups if isinstance(g, dict) and g.get("name")]
+    primary = AUTO_GROUP if AUTO_GROUP in gnames else allp[0]["name"]
+    if primary == RESERVE_NAME and len(allp) > 1:
+        primary = allp[0]["name"]
+    groups.insert(0, {"name": FALLBACK_GROUP, "type": "fallback", "url": "http://www.gstatic.com/generate_204",
+                      "interval": 300, "lazy": True, "proxies": [primary, RESERVE_NAME]})
+    for g in groups[1:]:
+        lst = g.get("proxies") if isinstance(g, dict) else None
+        if isinstance(g, dict) and g.get("type") == "select" and isinstance(lst, list) and lst:
+            if FALLBACK_GROUP not in lst:
+                lst.insert(0, FALLBACK_GROUP)
+            g["proxies"] = lst
+            break
+    return yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False).encode()
+
+
 def strip_awg(clash_yaml):
     """Clash-конфиг без AmneziaWG – для приложений, которые его не умеют."""
     cfg = yaml.safe_load(clash_yaml)
@@ -479,9 +597,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # Панель 3.9 отдаёт JSON-подписку с Content-Type text/plain – определяем по телу.
                 body = fix_vless_encryption(body, load_grace())
             elif code == 200 and "text/plain" in headers.get("content-type", ""):
-                body = strip_links(body, load_grace())
+                body = add_fallback_links(strip_links(body, load_grace()))
             if code == 200 and clash and CONF.get("auto", True):
                 body = add_auto(body)
+            if code == 200 and clash:
+                body = add_fallback(body)
             if code == 200 and clash and CONF.get("dns", True):
                 body = add_dns(body)
             if code == 200 and awg:

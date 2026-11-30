@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.6.0"
+KIT_VERSION="1.7.0"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -1193,6 +1193,31 @@ deep_clients() {
   c_info "Проверка идёт с самого сервера: доступность из вашей сети она не покажет. Остальные протоколы проверены только по открытому порту."
 }
 
+# Скорость ноги каскада: реальное скачивание через цепочку «входной → зарубежный», как у клиентов.
+# РКН местами режет TCP к зарубежным датацентрам после первых килобайт – мелкий запрос этого не показывает, поэтому качаем 10 МБ.
+cascade_legtest() {
+  local st xray sid link cfg port=18099 pid speed mbps
+  st=$(cascade_state); [[ -n $st ]] || return 0
+  xray=$(ls /usr/local/x-ui/bin/xray-linux-* 2>/dev/null | head -1); [[ -x $xray ]] || return 0
+  sid=$(clients 2>/dev/null | jq -r '[.[] | select(.enable == true and .subId != "") | .subId][0] // empty')
+  [[ -n $sid ]] || return 0
+  link=$(collect_links "$sid" '^vless://.*security=reality' | head -1)
+  [[ -n $link ]] || { c_info "Нога каскада: нет REALITY-ссылки для прогона – не измерил"; return 0; }
+  cfg=$(mktemp --suffix=.json)
+  deep_client_config "$link" "$port" >"$cfg" 2>/dev/null || { rm -f "$cfg"; c_info "Нога каскада: не собрал клиентский конфиг – не измерил"; return 0; }
+  echo; echo "${B}Нога каскада${N} (10 МБ через выходной сервер, как у клиентов)"
+  "$xray" run -c "$cfg" >/dev/null 2>&1 & pid=$!
+  sleep 2
+  speed=$(curl -fsS -m 40 --socks5-hostname "127.0.0.1:$port" -o /dev/null -w '%{speed_download}' https://proof.ovh.net/files/10Mb.dat 2>/dev/null)
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; rm -f "$cfg"
+  if [[ -n $speed && $speed != 0 ]]; then
+    mbps=$(awk -v s="$speed" 'BEGIN {printf "%.1f", s * 8 / 1000000}')
+    c_ok "нога каскада жива: $mbps Мбит/с через выходной сервер"
+  else
+    c_warn "нога каскада: тестовый файл через выходной сервер не скачался – либо нога деградирована (РКН режет TCP к зарубежным датацентрам), либо недоступен proof.ovh.net. Перепроверьте позже"
+  fi
+}
+
 # После успешной kit check --deep: сервер исправен, но проверка шла с него самого. Чем отличить сеть от клиента.
 # Страницу по https отдаёт: «всё на 443» – nginx (сайт-заглушка), отдельные порты – kit-sub на порту подписки
 # (на корень отвечает «404 Not Found», тоже ответ сервера). Без сертификата веб-страницы нет – проверяем SSH.
@@ -1228,7 +1253,7 @@ cmd_check() {
   # Прежние имена сайта с истёкшим льготным сроком (после kit net site) – единственное, что kit check убирает сам.
   (grace_cleanup) || true
   run_checks
-  if [[ $deep == yes ]]; then echo; echo "${B}Подключения${N}"; deep_clients; fi
+  if [[ $deep == yes ]]; then echo; echo "${B}Подключения${N}"; deep_clients; cascade_legtest; fi
   echo
   if ((CHECK_BAD == 0)); then
     echo "${G}${B}Всё в порядке.${N}$( ((CHECK_WARN)) && echo " Предупреждений: $CHECK_WARN." || true)"
@@ -3003,6 +3028,33 @@ cascade_tpl_patch() { # шаблон-json [outbound-json] – вставить/�
   fi
 }
 
+# Резервная ссылка для подписок собирается из живого каскадного outbound – не из того, что когда-то
+# вводил пользователь. Поэтому файл появляется и там, где каскад включён старыми версиями kit,
+# и не расходится с реальным конфигом. Без каскада файла быть не должно.
+cascade_fallback_sync() {
+  local ob link
+  ob=$(xray_tpl_get 2>/dev/null | jq -c '.xraySetting.outbounds[] | select(.tag == "cascade")' 2>/dev/null | head -1)
+  if [[ -z $ob ]]; then rm -f /etc/kit/cascade-fallback; return 0; fi
+  link=$(python3 - "$ob" <<'PY'
+import json, sys
+ob = json.loads(sys.argv[1])
+v = ob["settings"]["vnext"][0]; u = v["users"][0]
+rs = ob["streamSettings"]["realitySettings"]; net = ob["streamSettings"].get("network", "tcp")
+q = f"type={net}&security=reality&pbk={rs.get('publicKey','')}&sid={rs.get('shortId','')}&sni={rs.get('serverName','')}&fp={rs.get('fingerprint','chrome')}"
+if u.get("flow"):
+    q += f"&flow={u['flow']}"
+if net == "xhttp":
+    x = ob["streamSettings"].get("xhttpSettings", {})
+    q += f"&path={x.get('path','/')}&mode={x.get('mode','auto')}"
+print(f"vless://{u['id']}@{v['address']}:{v['port']}?{q}#cascade")
+PY
+)
+  [[ -n $link ]] || return 0
+  install -d -m 755 /etc/kit
+  [[ $(cat /etc/kit/cascade-fallback 2>/dev/null) == "$link" ]] || { printf '%s
+' "$link" > /etc/kit/cascade-fallback; chmod 600 /etc/kit/cascade-fallback; }
+}
+
 cascade_state() { xray_tpl_get | jq -c '.xraySetting.outbounds[] | select(.tag == "cascade") | {address: .settings.vnext[0].address, port: .settings.vnext[0].port}' 2>/dev/null | head -1; }
 
 # Свои домены в раздельной маршрутизации: хранятся в /etc/kit/direct-domains (по одному на строку, # — комментарий).
@@ -3166,10 +3218,13 @@ cascade_on() {
   tpl=$(xray_tpl_get | jq -c '.xraySetting')
   patched=$(cascade_tpl_patch "$tpl" "$ob")
   cascade_apply "$patched" "$tpl"
+  cascade_fallback_sync
   st=$(cascade_state)
   say "Каскад включён: весь трафик Xray теперь выходит через $(jq -r '.address + ":" + (.port | tostring)' <<<"$st" 2>/dev/null || echo 'зарубежный сервер')"
   say "${D}Клиентские подписки менять не нужно: ссылки указывают на этот сервер, каскад – внутри него.${N}"
   say "${D}Домены .ru/.su/.рф идут напрямую (не через каскад) – российские сервисы не увидят зарубежный IP.${N}"
+  say "${D}В подписках появился резервный профиль «Резерв · напрямую»: прямое подключение к зарубежному серверу${N}"
+  say "${D}на случай, если входной заблокируют. Учтите: через него .ru-сервисы пойдут с зарубежным IP.${N}"
   say "${D}Исключение – MTProto: он работает отдельным процессом mtg и идёт к серверам Telegram напрямую.${N}"
   say "Выключить: kit cascade off"
 }
@@ -3180,6 +3235,7 @@ cascade_off() {
   jq -e '.outbounds[] | select(.tag == "cascade")' <<<"$tpl" >/dev/null 2>&1 || { say "Каскад и так выключен."; return 0; }
   patched=$(cascade_tpl_patch "$tpl")
   cascade_apply "$patched" "$tpl"
+  cascade_fallback_sync
   say "Каскад выключен: трафик снова выходит напрямую с этого сервера."
 }
 
@@ -3687,6 +3743,7 @@ case "$cmd_key" in
     limit_timer_enabled || limit_timer_on >/dev/null 2>&1 || true
     (mt_sync) >/dev/null 2>&1 || true # ссылка MTProto в панели и секреты под нынешний сайт (1.2.1)
     (grace_cleanup) >/dev/null 2>&1 || true
+    (cascade_fallback_sync) >/dev/null 2>&1 || true # резервная ссылка в подписки на серверах, где каскад включён старыми версиями
     sub_extra_sync ;;
   "__mtproto "*) mt_sync "${2:-}" ;;
   "__applinks "*) app_links "${2:-}" ;;
