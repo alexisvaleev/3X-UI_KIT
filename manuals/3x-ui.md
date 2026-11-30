@@ -54,7 +54,7 @@
 Подключитесь к серверу по SSH и выполните:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.7/scripts/3x-ui.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.6.0/scripts/3x-ui.sh)
 ```
 
 Если запускаете в терминале, скрипт спросит, под какой сайт маскировать сервер:
@@ -124,7 +124,7 @@ MTProto в режиме «всё на 443»: верный порт в ссылк
 и не занят ли порт 443 чужим сайтом (предложит отключить его автоматически):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.7/scripts/kit-cascade.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.6.0/scripts/kit-cascade.sh)
 ```
 
 Или вручную. На **зарубежном** сервере:
@@ -204,7 +204,7 @@ kit version           # версии kit, панели и ядра, включе
 Сервер ставили версией 1.0? В ней команды `kit update` ещё нет, поэтому один раз:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.5.7/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
+curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.6.0/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
 ```
 
 Дальше обновления будут приходить сами.
@@ -245,8 +245,14 @@ kit net on reality2         # создать второй REALITY на высо�
 kit net fp firefox          # сменить отпечаток клиента у всех подключений
 kit net masq on             # Hysteria2 отвечает на чужой запрос страницей сайта
 kit net panel domain        # панель и подписка открываются и по домену (только со своим доменом); kit net panel ip – как раньше
+kit net keys on             # отключить вход на сервер по паролю: только SSH-ключи (проверит, что ключи есть)
 kit net split on          # через VPN только список (по умолчанию популярные иностранные сервисы), остальное напрямую; kit net split check | off
 ```
+
+`kit net keys on` отключает вход на сервер по паролю: дальше только SSH-ключи. Парольный вход перебирают
+боты всего интернета круглосуточно, и отключать его стоит всем — но сначала заведите ключ со своего компьютера
+(`ssh-copy-id root@<адрес-сервера>`) и проверьте вход в новом окне. Команда откажется работать, если ключей на сервере
+нет: без ключа вы потеряете доступ к серверу окончательно. Вернуть парольный вход: `kit net keys off`.
 
 Панель меняет подключения на ходу, без перезапуска. Если ядро Xray не приняло правку и порт закрылся (так бывает с
 маскировкой Hysteria2), `kit net` сам перезапускает ядро и говорит об этом: подключения прерываются на пару секунд.

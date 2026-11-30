@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.5.7"
+KIT_VERSION="1.6.0"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -3037,6 +3037,75 @@ net_direct() {
   esac
 }
 
+# ---------- SSH: вход только по ключам ----------
+# Отключение пароля необратимо для того, у кого нет ключа: поэтому ключи проверяются до любых правок,
+# а текущая сессия переживает reload sshd и остаётся страховкой, пока пользователь не проверил вход в новом окне.
+SSH_KEYS_CONF=/etc/ssh/sshd_config.d/00-kit-keys-only.conf
+
+ssh_keys_count() { # сколько валидных ключей лежит у root и пользователей
+  local f line n=0
+  for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
+    [[ -f $f ]] || continue
+    while IFS= read -r line; do
+      grep -qE '(^|[[:space:]])(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-[a-z0-9]+|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)([[:space:]]|$)' <<<"$line" && n=$((n + 1))
+    done <"$f"
+  done
+  echo "$n"
+}
+
+ssh_pass_effective() { # yes/no из действующей конфигурации sshd (пусто, если не удалось спросить)
+  sshd -T 2>/dev/null | awk '$1 == "passwordauthentication" {print $2; exit}'
+}
+
+ssh_reload() {
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null \
+    || systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null
+}
+
+net_keys() { # [on|off]
+  local act=${1:-} keys eff
+  case $act in
+    "")
+      eff=$(ssh_pass_effective); keys=$(ssh_keys_count)
+      if [[ $eff == no ]]; then say "Вход по паролю: ${G}выключен${N} – сервер пускает только по ключам."
+      elif [[ $eff == yes ]]; then say "Вход по паролю: ${Y}включён${N} – сервер перебирают боты всего интернета."
+      else say "Вход по паролю: не удалось определить (sshd не ответил)."; fi
+      if ((keys > 0)); then say "SSH-ключей на сервере: $keys."
+      else say "SSH-ключей нет – пароль отключать нельзя, потеряете доступ к серверу."; fi
+      say "${D}Только ключи: kit net keys on · вернуть пароль: kit net keys off${N}" ;;
+    on)
+      [[ -d /etc/ssh/sshd_config.d ]] && grep -qs 'Include.*/etc/ssh/sshd_config\.d' /etc/ssh/sshd_config \
+        || die "Этот sshd не читает sshd_config.d – правьте /etc/ssh/sshd_config вручную: PasswordAuthentication no"
+      keys=$(ssh_keys_count)
+      ((keys > 0)) || die "На сервере нет ни одного SSH-ключа: отключив пароль, вы потеряете доступ. Сначала со своего компьютера выполните ssh-copy-id root@<адрес-сервера>, проверьте, что входит без пароля, – и только потом kit net keys on."
+      [[ $(ssh_pass_effective) == no ]] && { say "Вход по паролю уже выключен."; return 0; }
+      say "${Y}Перед подтверждением:${N} откройте ${B}новое${N} окно терминала и убедитесь, что заходите на сервер по ключу без пароля."
+      say "Текущее окно не закрывайте – оно переживёт настройку и останется страховкой, если с ключами что-то не так."
+      ask_tty "Ключей на сервере: $keys. Отключить вход по паролю? [y/N] "
+      [[ $REPLY =~ ^[yYдД]$ ]] || { echo "Отменено."; return 0; }
+      printf '# Вход только по ключам (kit net keys). Убрать файл и перечитать sshd – и парольный вход вернётся.\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' >"$SSH_KEYS_CONF"
+      chmod 600 "$SSH_KEYS_CONF"
+      sshd -t 2>/dev/null || { rm -f "$SSH_KEYS_CONF"; die "sshd не принял конфигурацию – ничего не изменилось."; }
+      ssh_reload || { rm -f "$SSH_KEYS_CONF"; ssh_reload; die "Не смог перечитать sshd – изменения откачены, ничего не изменилось."; }
+      sleep 1
+      if [[ $(ssh_pass_effective) == no ]]; then
+        say "${G}Готово:${N} вход по паролю выключен – сервер пускает только по ключам."
+        say "Проверьте вход в новом окне ещё раз, прежде чем закрыть это. Вернуть пароль: kit net keys off"
+      else
+        rm -f "$SSH_KEYS_CONF"; ssh_reload
+        die "После перечитывания пароль всё ещё включён: кто-то ещё задаёт PasswordAuthentication в /etc/ssh/sshd_config или в файле sshd_config.d раньше моего – изменения откачены, разберитесь вручную."
+      fi ;;
+    off)
+      [[ -f $SSH_KEYS_CONF ]] || { say "Режим «только ключи» не включён (файла $SSH_KEYS_CONF нет)."; return 0; }
+      rm -f "$SSH_KEYS_CONF"
+      ssh_reload || die "Файл убран, но sshd не перечитался: перезапустите службу вручную (systemctl reload ssh)."
+      sleep 1
+      if [[ $(ssh_pass_effective) == yes ]]; then say "Вход по паролю снова включён."
+      else say "Файл убран, но sshd всё ещё не пускает по паролю: видимо, он выключен ещё где-то в /etc/ssh/sshd_config*."; fi ;;
+    *) die "kit net keys [on|off]" ;;
+  esac
+}
+
 # Живое применение: пересобирает правило в шаблоне Xray по текущему файлу. Работает и при выключенном
 # каскаде — тогда правило просто безвредно (трафик и так весь прямой).
 direct_apply() {
@@ -3153,8 +3222,9 @@ cmd_net() {
     panel) net_panel "$@" ;;
     split) net_split "$@" ;;
     direct) net_direct "$@" ;;
+    keys) net_keys "$@" ;;
     vision) case ${1:-} in on) cmd_vision --all ;; off) cmd_vision --all off ;; *) die "kit net vision on|off" ;; esac ;;
-    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен]" ;;
+    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off]" ;;
   esac
 }
 
@@ -3318,6 +3388,12 @@ n_dns() {
   ask_num "1 – включить, 2 – выключить, Enter – оставить как есть: "
   case $REPLY in 1) net_dns on ;; 2) net_dns off ;; esac
 }
+n_keys() {
+  net_keys
+  echo
+  ask_num "1 – только ключи, 2 – вернуть пароль, Enter – назад: "
+  case $REPLY in 1) net_keys on ;; 2) net_keys off ;; esac
+}
 n_cascade() {
   cascade_status
   echo
@@ -3350,8 +3426,8 @@ menu_net() {
   local c
   while :; do
     echo
-    box "Протоколы, порты и маскировка" "1. Показать протоколы и порты" "2. Сменить сайт маскировки" "3. Сменить порт протокола" "4. Выключить или включить протокол" "5. Сменить отпечаток клиента" "6. Второй REALITY на высоком порту" "7. Панель и подписка: по IP или по домену" "8. Раздельная маршрутизация" "9. DNS в подписках (против утечек)" "10. Hysteria2: ответ чужим запросам" "11. Убрать прежние имена сайта" "12. Поток vision у REALITY" "13. Каскад через зарубежный сервер" "" "0. Назад"
-    ask_num "Выбор [0-13]: "; c=$REPLY
+    box "Протоколы, порты и маскировка" "1. Показать протоколы и порты" "2. Сменить сайт маскировки" "3. Сменить порт протокола" "4. Выключить или включить протокол" "5. Сменить отпечаток клиента" "6. Второй REALITY на высоком порту" "7. Панель и подписка: по IP или по домену" "8. Раздельная маршрутизация" "9. DNS в подписках (против утечек)" "10. Hysteria2: ответ чужим запросам" "11. Убрать прежние имена сайта" "12. Поток vision у REALITY" "13. Каскад через зарубежный сервер" "14. SSH: вход только по ключам" "" "0. Назад"
+    ask_num "Выбор [0-14]: "; c=$REPLY
     case $c in
       1) run_action net_show; pause ;;
       2) run_action n_site; pause ;;
@@ -3366,6 +3442,7 @@ menu_net() {
       11) run_action n_cleanup; pause ;;
       12) run_action n_vision; pause ;;
       13) run_action n_cascade; pause ;;
+      14) run_action n_keys; pause ;;
       0 | "") return 0 ;;
       *) echo "Нет такого пункта." ;;
     esac
