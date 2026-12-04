@@ -648,6 +648,8 @@ cmd_del() {
 KIT_SIGNERS=(
   # SHA256:2xhrUdSyJCyyrCc9k5NiIBUPL90X7KOVItmRTNeDsPM (alexisvaleev, 2026-11-26; ключ независимого форка)
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC7pMA+Pv58PKnfcf+NwEJoNeCqrv+F0HIrnmjpWpLiq 3X-UI KIT releases"
+  # SHA256:ckrhtE9SofAoIEsSVGs/CMd5L+OvYnjS4PKuNXzqtpQ (вендорский сервер, 2026-12-04; подпись релизов, когда ПК недоступен)
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINfiLxfHHflUdmqyN8PRLOtgAk6+CGRHvjSW6jlRE1VQ 3X-UI KIT releases server"
 )
 KIT_SIG_NS="3x-ui-kit-release"
 KIT_SIG_ID="releases@3x-ui-kit"
