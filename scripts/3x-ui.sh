@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.12.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-02).
 XUI_INSTALL_SHA256="74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
-KIT_VERSION="1.8.1"
+KIT_VERSION="1.8.2"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -452,29 +452,17 @@ issue_domain_cert() {
 # Теперь порт 80 постоянно слушает nginx (сайт-заглушка), поэтому переводим продление на webroot:
 # acme.sh кладёт файл проверки в /var/www/kit, а nginx отдаёт его по /.well-known/acme-challenge/.
 acme_webroot_sync() {
-  local acme=/root/.acme.sh/acme.sh conf dom have_ip=no ip_ecc=no
-  local -a ecc=()
+  local conf dom
   install -d -m 755 /var/www/kit/.well-known/acme-challenge
   for conf in /root/.acme.sh/*/*.conf; do
     [[ -f $conf ]] || continue
     dom=$(sed -n "s/^Le_Domain='\(.*\)'$/\1/p" "$conf" | head -n 1)
-    if [[ $dom == "$HOST" ]]; then
-      have_ip=yes
-      [[ $conf == *_ecc/* ]] && ip_ecc=yes
-    fi
     [[ -n $dom && ( $dom == "$HOST" || $dom == "${DOMAIN:-}" ) ]] || continue
     grep -qxF "Le_Webroot='/var/www/kit'" "$conf" \
       || sed -i "s|^Le_Webroot=.*|Le_Webroot='/var/www/kit'|" "$conf"
   done
-  # После продления новый сертификат должен подхватить nginx, а не только панель.
-  if [[ -x $acme && $PANEL_SSL == ip && $have_ip == yes && $HOST =~ ^[0-9.]+$ && -s /root/cert/ip/fullchain.pem ]]; then
-    [[ $ip_ecc == yes ]] && ecc=(--ecc)
-    "$acme" --install-cert -d "$HOST" "${ecc[@]}" \
-      --key-file /root/cert/ip/privkey.pem \
-      --fullchain-file /root/cert/ip/fullchain.pem \
-      --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true; systemctl reload nginx >/dev/null 2>&1 || true" \
-      >/dev/null 2>&1 || true
-  fi
+  # nginx перечитывает сертификат по cron /etc/cron.d/kit-nginx-reload – отдельный
+  # restart x-ui здесь не нужен и только мешал бы следующим запросам установщика.
 }
 
 # Let's Encrypt не выдал сертификат на IP, а режим со своим доменом без него не работает: предлагаем

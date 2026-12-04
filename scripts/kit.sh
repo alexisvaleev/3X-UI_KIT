@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.1"
+KIT_VERSION="1.8.2"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -98,9 +98,14 @@ dns_a() { # домен → IPv4 по одному в строке
 . "$XUI_ENV"; . "$KIT_ENV"
 
 API=""; API_OK=no
-for scheme in https http; do
-  API="$scheme://127.0.0.1:$XUI_PANEL_PORT/$XUI_WEB_BASE_PATH/panel/api"
-  if curl -fsk -m 5 -o /dev/null -H @<(printf 'Authorization: Bearer %s\n' "$XUI_API_TOKEN") "$API/server/getNewUUID" 2>/dev/null; then API_OK=yes; break; fi
+# Панель может перезапускаться (продление сертификата, обновление): не принимаем короткое
+# «нет ответа» за устаревший токен и не выпускаем новый без нужды.
+for _attempt in 1 2 3 4 5; do
+  for scheme in https http; do
+    API="$scheme://127.0.0.1:$XUI_PANEL_PORT/$XUI_WEB_BASE_PATH/panel/api"
+    if curl -fsk -m 5 -o /dev/null -H @<(printf 'Authorization: Bearer %s\n' "$XUI_API_TOKEN") "$API/server/getNewUUID" 2>/dev/null; then API_OK=yes; break 2; fi
+  done
+  sleep 1
 done
 if [[ $API_OK == no && -x /usr/local/x-ui/x-ui ]]; then
   # Токен из файла не подошёл (после обновления с 1.0, смены токена, переустановки панели). Токены хранятся хэшами, прочитать
@@ -3400,7 +3405,7 @@ port_listening() { ss -H -ln"${2:0:1}" "sport = :$1" 2>/dev/null | grep -q .; }
 # acme.sh по умолчанию продлевает сертификат в standalone-режиме и занимает порт 80.
 # Когда на 80 стоит наша заглушка, проверка должна идти через webroot.
 decoy_acme_webroot() {
-  local acme=/root/.acme.sh/acme.sh conf dom have_ip=no ip_ecc=no domain=""
+  local acme=/root/.acme.sh/acme.sh conf dom have_ip=no ip_ecc=no domain="" changed=no
   local -a ecc=()
   install -d -m 755 /var/www/kit/.well-known/acme-challenge
   domain=$(panel_conf_py info "$PANEL_CONF" 2>/dev/null | awk '{print $1}') || true
@@ -3412,10 +3417,14 @@ decoy_acme_webroot() {
       [[ $conf == *_ecc/* ]] && ip_ecc=yes
     fi
     [[ -n $dom && ( $dom == "$HOST" || ( -n $domain && $dom == "$domain" ) ) ]] || continue
-    grep -qxF "Le_Webroot='/var/www/kit'" "$conf" \
-      || sed -i "s|^Le_Webroot=.*|Le_Webroot='/var/www/kit'|" "$conf"
+    if ! grep -qxF "Le_Webroot='/var/www/kit'" "$conf"; then
+      sed -i "s|^Le_Webroot=.*|Le_Webroot='/var/www/kit'|" "$conf"
+      changed=yes
+    fi
   done
-  if [[ -x $acme && $have_ip == yes && $HOST =~ ^[0-9.]+$ && -s /root/cert/ip/fullchain.pem ]]; then
+  # install-cert запускает reloadcmd и перезапускает x-ui. Делаем это только при первой
+  # миграции: иначе каждый kit-вызов дергал бы панель и ломал следующий за ним запрос.
+  if [[ $changed == yes && -x $acme && $have_ip == yes && $HOST =~ ^[0-9.]+$ && -s /root/cert/ip/fullchain.pem ]]; then
     [[ $ip_ecc == yes ]] && ecc=(--ecc)
     "$acme" --install-cert -d "$HOST" "${ecc[@]}" \
       --key-file /root/cert/ip/privkey.pem \
@@ -4012,8 +4021,9 @@ case "$cmd_key" in
     (mt_sync) >/dev/null 2>&1 || true # ссылка MTProto в панели и секреты под нынешний сайт (1.2.1)
     (grace_cleanup) >/dev/null 2>&1 || true
     (cascade_fallback_sync) >/dev/null 2>&1 || true # резервная ссылка в подписки на серверах, где каскад включён старыми версиями
-    (decoy_sync) >/dev/null 2>&1 || true # сайт-заглушка на 80/8443 у установок, обновившихся с 1.7.0
-    sub_extra_sync ;;
+    sub_extra_sync
+    # Заглушка – последней: её первая миграция перезапускает x-ui, после неё API уже не нужен.
+    (decoy_sync) >/dev/null 2>&1 || true ;;
   "__mtproto "*) mt_sync "${2:-}" ;;
   "__applinks "*) app_links "${2:-}" ;;
   "update "*) shift; cmd_update "$@" ;;
