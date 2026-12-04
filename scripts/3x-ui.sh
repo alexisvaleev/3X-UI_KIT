@@ -36,10 +36,10 @@ wait_apt_idle() {
   return 0
 }
 
-XUI_VERSION="v3.11.0"
-# SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-11-26).
-XUI_INSTALL_SHA256="9684bae4f769b2127fcceceb4f200045657381311867529e6ba76c6b58e2825d"
-KIT_VERSION="1.7.0"
+XUI_VERSION="v3.12.0"
+# SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-02).
+XUI_INSTALL_SHA256="74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
+KIT_VERSION="1.8.0"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -147,6 +147,14 @@ trap 'die "Ошибка в строке $LINENO. Исправьте причин
 
 rand_str() { openssl rand -base64 48 | tr -dc 'a-zA-Z0-9' | head -c "$1"; }
 port_busy() { ss -H -ln"${2:0:1}" "sport = :$1" 2>/dev/null | grep -q .; }
+# Порт слушает именно наш nginx с сайтом-заглушкой (а не чужой сайт в этом же nginx).
+kit_nginx_listens() { # порт
+  local port=$1
+  [[ -f /etc/nginx/conf.d/kit.conf ]] || return 1
+  grep -qE "^[[:space:]]*listen[[:space:]]+(\[::\]:)?$port([[:space:]]|;)" /etc/nginx/conf.d/kit.conf 2>/dev/null || return 1
+  ss -H -ltnp "sport = :$port" 2>/dev/null | grep -q nginx
+}
+kit_nginx_on_80() { kit_nginx_listens 80; }
 
 public_ip() {
   local ip
@@ -395,7 +403,7 @@ choose_masking() {
 # Сертификат для домена через acme.sh, который уже поставил установщик 3X-UI.
 # Продлевает его тот же cron, а после продления nginx перечитывает сертификат.
 issue_domain_cert() {
-  local acme=/root/.acme.sh/acme.sh rc=0 log=/var/log/kit-domain-cert.log
+  local acme=/root/.acme.sh/acme.sh rc=0 log=/var/log/kit-domain-cert.log webroot=/var/www/kit
   ufw_open_80
   if [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] \
     && openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$DOMAIN" 2>/dev/null | grep -q 'does match' \
@@ -405,7 +413,16 @@ issue_domain_cert() {
     return 0
   fi
   [[ -x $acme ]] || { warn "Не нашёл acme.sh, которым установщик 3X-UI получает сертификаты: не могу выпустить сертификат для $DOMAIN."; return 1; }
-  port_busy 80 tcp && { warn "Порт 80/tcp занят: Let's Encrypt не сможет проверить домен $DOMAIN."; return 1; }
+  # На повторном запуске порт 80 уже слушает наш nginx с сайтом-заглушкой: standalone-проверка
+  # занять его не сможет, поэтому файл проверки кладём в webroot и отдаём через nginx.
+  local -a method
+  if [[ -d $webroot ]] && kit_nginx_on_80; then
+    install -d -m 755 "$webroot/.well-known/acme-challenge"
+    method=(--webroot "$webroot")
+  else
+    port_busy 80 tcp && { warn "Порт 80/tcp занят: Let's Encrypt не сможет проверить домен $DOMAIN."; return 1; }
+    method=(--standalone --httpport 80)
+  fi
   say "Получаю сертификат Let's Encrypt для ${B}$DOMAIN${N}"
   install -m 600 /dev/null "$log"
   # Сбои бывают временными (например, ошибка TLS при скачивании готового сертификата): до трёх попыток.
@@ -413,7 +430,7 @@ issue_domain_cert() {
   spin_start "Жду ответа Let's Encrypt"
   for try in 1 2 3; do
     rc=0
-    "$acme" --issue -d "$DOMAIN" --standalone --httpport 80 --server letsencrypt --keylength ec-256 ${rc_force:-} >>"$log" 2>&1 || rc=$?
+    "$acme" --issue -d "$DOMAIN" "${method[@]}" --server letsencrypt --keylength ec-256 ${rc_force:-} >>"$log" 2>&1 || rc=$?
     [[ $rc == 0 || $rc == 2 ]] && break
     local rc_force="--force"
     sleep 10
@@ -429,6 +446,35 @@ issue_domain_cert() {
   chmod 644 "$DOMAIN_CERT_DIR/fullchain.pem"
   chmod 600 "$DOMAIN_CERT_DIR/privkey.pem"
   return 0
+}
+
+# acme.sh продлевает сертификаты в standalone-режиме и на время проверки занимает порт 80.
+# Теперь порт 80 постоянно слушает nginx (сайт-заглушка), поэтому переводим продление на webroot:
+# acme.sh кладёт файл проверки в /var/www/kit, а nginx отдаёт его по /.well-known/acme-challenge/.
+acme_webroot_sync() {
+  local acme=/root/.acme.sh/acme.sh conf dom have_ip=no ip_ecc=no
+  local -a ecc=()
+  install -d -m 755 /var/www/kit/.well-known/acme-challenge
+  for conf in /root/.acme.sh/*/*.conf; do
+    [[ -f $conf ]] || continue
+    dom=$(sed -n "s/^Le_Domain='\(.*\)'$/\1/p" "$conf" | head -n 1)
+    if [[ $dom == "$HOST" ]]; then
+      have_ip=yes
+      [[ $conf == *_ecc/* ]] && ip_ecc=yes
+    fi
+    [[ -n $dom && ( $dom == "$HOST" || $dom == "${DOMAIN:-}" ) ]] || continue
+    grep -qxF "Le_Webroot='/var/www/kit'" "$conf" \
+      || sed -i "s|^Le_Webroot=.*|Le_Webroot='/var/www/kit'|" "$conf"
+  done
+  # После продления новый сертификат должен подхватить nginx, а не только панель.
+  if [[ -x $acme && $PANEL_SSL == ip && $have_ip == yes && $HOST =~ ^[0-9.]+$ && -s /root/cert/ip/fullchain.pem ]]; then
+    [[ $ip_ecc == yes ]] && ecc=(--ecc)
+    "$acme" --install-cert -d "$HOST" "${ecc[@]}" \
+      --key-file /root/cert/ip/privkey.pem \
+      --fullchain-file /root/cert/ip/fullchain.pem \
+      --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true; systemctl reload nginx >/dev/null 2>&1 || true" \
+      >/dev/null 2>&1 || true
+  fi
 }
 
 # Let's Encrypt не выдал сертификат на IP, а режим со своим доменом без него не работает: предлагаем
@@ -630,12 +676,13 @@ main() {
   fi
 
   # Прошлый запуск мог упасть после установки nginx: его сайт по умолчанию держит порт 80 и мешает выпустить сертификат.
-  # $XUI_ENV без $RESULT (иначе выше остановились бы) или наш kit.conf – след незавершённого запуска. kit.conf порт 80
-  # не слушает и остаётся после сбоя на nginx -t, поэтому чужими считаем всё, кроме него и нетронутого default из пакета;
-  # свои server прямо в nginx.conf – тоже чужой сайт.
+  # $XUI_ENV без $RESULT (иначе выше остановились бы) или наш kit.conf – след незавершённого запуска. Готовый kit.conf
+  # сам слушает 80 (сайт-заглушка) и под эту чистку не попадает; чужими считаем всё, кроме нетронутого default из пакета,
+  # а свои server прямо в nginx.conf – тоже чужой сайт.
   if [[ -f $XUI_ENV || -f /etc/nginx/conf.d/kit.conf ]] && ss -H -ltnp "sport = :80" 2>/dev/null | grep -q nginx \
      && [[ -z $(find /etc/nginx/conf.d -mindepth 1 -name '*.conf' ! -name kit.conf 2>/dev/null) ]] \
      && [[ -z $(find /etc/nginx/sites-enabled -mindepth 1 ! -name default 2>/dev/null) ]] && nginx_default_stock \
+     && ! grep -qE '^[[:space:]]*listen[[:space:]]+(\[::\]:)?80([[:space:]]|;)' /etc/nginx/conf.d/kit.conf 2>/dev/null \
      && ! grep -qE '^[[:space:]]*server[[:space:]]*\{' /etc/nginx/nginx.conf 2>/dev/null; then
     say "Остановил стандартный сайт nginx от прошлого запуска: он занимал порт 80"
     systemctl stop nginx >/dev/null 2>&1 || true
@@ -648,14 +695,14 @@ main() {
     say "Беру ваш сертификат из прошлого запуска: /root/cert/custom"
   fi
   if [[ $PANEL_SSL == auto ]]; then
-    if port_busy 80 tcp; then
+    if port_busy 80 tcp && ! kit_nginx_on_80; then
       PANEL_SSL=none
       later "Порт 80 занят – сертификат для панели не получить. Панель будет доступна только через SSH-туннель."
     else
       PANEL_SSL=ip
     fi
   fi
-  [[ $PANEL_SSL == ip ]] && port_busy 80 tcp && die "Для сертификата панели нужен свободный порт 80/tcp."
+  [[ $PANEL_SSL == ip ]] && port_busy 80 tcp && ! kit_nginx_on_80 && die "Для сертификата панели нужен свободный порт 80/tcp."
   # Доверенный сертификат (Let's Encrypt или свой) – панель и подписка доступны снаружи по HTTPS.
   TRUSTED=no
   [[ $PANEL_SSL == ip || $PANEL_SSL == custom ]] && TRUSTED=yes
@@ -1023,6 +1070,7 @@ install_xui() { # порт путь логин пароль
   if ! XUI_NONINTERACTIVE=1 XUI_SSL_MODE="${PANEL_SSL/custom/none}" XUI_SERVER_IP="$HOST" \
       XUI_PANEL_PORT="$1" XUI_WEB_BASE_PATH="$2" \
       XUI_USERNAME="$3" XUI_PASSWORD="$4" \
+      XUI_ENABLE_FAIL2BAN=true \
       bash "$tmp" "$XUI_VERSION" </dev/null >/var/log/3x-ui-install.log 2>&1; then
     spin_stop
     tail -20 /var/log/3x-ui-install.log >&2
@@ -1137,6 +1185,13 @@ setup_ufw() {
   local ssh_port o
   ssh_port=$(ssh_ports)
   for o in ${ssh_port:-22}; do OPEN+=("$o/tcp"); done
+  # Один порт могли добавить разные шаги (например, 80 – сайт-заглушка и сертификат): оставляем по одному.
+  local -A seen=()
+  local -a uniq=()
+  for o in "${OPEN[@]}"; do
+    [[ -n ${seen[$o]:-} ]] || { seen[$o]=1; uniq+=("$o"); }
+  done
+  OPEN=("${uniq[@]}")
   ok "ufw: открыто ${#OPEN[@]} портов (${OPEN[*]}), панель не торчит наружу"
   for o in "${OPEN[@]}"; do ufw allow "$o" >/dev/null; done
   ufw --force enable >/dev/null || later "ufw не включился (так бывает в контейнерах) – откройте порты у хостера вручную."
@@ -1611,11 +1666,11 @@ stub_site() {
 
 
 setup_nginx() {
-  say "Настраиваю nginx: всё TCP через порт 443"
+  say "Настраиваю nginx: всё TCP через 443, сайт-заглушка ещё на 80 и 8443"
   spin_start "Ставлю nginx"
   apt-get install -y -qq nginx libnginx-mod-stream >/dev/null
   spin_stop
-  # Порт 80 нужен Let's Encrypt для продления сертификата – сайт nginx по умолчанию убираем.
+  # Порт 80 нужен Let's Encrypt для проверки через webroot – сайт nginx по умолчанию убираем.
   rm -f /etc/nginx/sites-enabled/default
   # apt уже запустил nginx со стандартным сайтом на :80. Если установка упадёт ниже, он не должен остаться и занимать порт.
   [[ -f /etc/nginx/kit-stream.conf ]] || systemctl stop nginx >/dev/null 2>&1 || true
@@ -1637,6 +1692,18 @@ setup_nginx() {
 
   install -d -m 755 /var/www/kit
   [[ -f /var/www/kit/index.html ]] || { if [[ -n ${STUB_HTML:-} ]]; then printf '%s' "$STUB_HTML"; else stub_site; fi; } >/var/www/kit/index.html
+
+  # Сайт-заглушка на 80 и 8443. Порт 80 нужен ещё и Let's Encrypt для проверки через webroot,
+  # 8443 – привычный alt-HTTPS. Чужую программу с этих портов не вытесняем.
+  local decoy80=yes decoy8443=yes
+  if port_busy 80 tcp && ! kit_nginx_listens 80; then
+    decoy80=no
+    later "Порт 80/tcp занят чужой программой: сайт-заглушка на нём не включена."
+  fi
+  if port_busy 8443 tcp && ! kit_nginx_listens 8443; then
+    decoy8443=no
+    later "Порт 8443/tcp занят чужой программой (возможно, вашим сайтом): сайт-заглушка на нём не включена."
+  fi
 
   # Маршруты – из текущих подключений панели: сайты REALITY, пути WebSocket, сервисы gRPC.
   local list reality_sni xhttp_sni mt_sni steal_domain locs="" kind path port
@@ -1750,6 +1817,48 @@ $locs
     }
 }
 NGX
+  # Порт 80: проверка Let's Encrypt (webroot) и обычный переход на HTTPS.
+  if [[ $decoy80 == yes ]]; then
+    cat >>/etc/nginx/conf.d/kit.conf <<NGX
+
+# HTTP: только ACME-проверка и редирект на HTTPS. Сайт-заглушка живёт на 443 и 8443.
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    server_tokens off;
+    access_log off;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/kit;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+NGX
+  fi
+  # Порт 8443: тот же сайт-заглушка по TLS, без панели и подписки.
+  if [[ $decoy8443 == yes ]]; then
+    cat >>/etc/nginx/conf.d/kit.conf <<NGX
+
+server {
+    listen 8443 ssl${h2:+ $h2};
+    listen [::]:8443 ssl${h2:+ $h2};
+    server_name _;${h2on}
+    ssl_certificate $CERT;
+    ssl_certificate_key $KEY;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log off;
+    location / {
+        root /var/www/kit;
+        index index.html;
+    }
+}
+NGX
+  fi
   if [[ -n $steal_domain ]]; then
     cat >>/etc/nginx/conf.d/kit.conf <<NGX
 
@@ -1782,9 +1891,13 @@ NGX
   fi
   systemctl enable nginx >/dev/null 2>&1
   systemctl restart nginx
+  # Если порт 80 ушёл под сайт-заглушку, acme.sh проверяет домен через webroot, а не standalone.
+  [[ $decoy80 == yes ]] && acme_webroot_sync
   # Let's Encrypt на IP продлевается каждые несколько дней – nginx раз в сутки перечитывает сертификат.
   echo '17 4 * * * root systemctl reload nginx >/dev/null 2>&1' >/etc/cron.d/kit-nginx-reload
   OPEN+=("443/tcp")
+  [[ $decoy80 == yes ]] && OPEN+=("80/tcp")
+  [[ $decoy8443 == yes ]] && OPEN+=("8443/tcp")
   local i
   for i in $(seq 1 10); do port_busy 443 tcp && return 0; sleep 1; done
   die "nginx не открыл порт 443."
@@ -1840,6 +1953,7 @@ ExecStart=/usr/bin/python3 /usr/local/lib/kit-sub/kit_sub.py
 Restart=on-failure
 RestartSec=5
 DynamicUser=yes
+SupplementaryGroups=kit
 LoadCredential=config.json:/etc/kit-sub/config.json
 ${1:+LoadCredential=cert.pem:$1}
 ${2:+LoadCredential=key.pem:$2}
@@ -1893,6 +2007,8 @@ install_kit_sub() {
       '{listen: "0.0.0.0", port: $port, path: $path, upstream: $up, cert: $cert, key: $key, host: $host} + (if $lh != $host then {link_host: $lh} else {} end)' >/etc/kit-sub/config.json
   fi
   chmod 600 /etc/kit-sub/config.json
+  # Группа для чтения резервной ссылки каскада непривилегированной службой подписки.
+  getent group kit >/dev/null 2>&1 || groupadd -r kit 2>/dev/null || groupadd kit 2>/dev/null || true
   if [[ $SINGLE == yes ]]; then
     kit_sub_unit >/etc/systemd/system/kit-sub.service
   else

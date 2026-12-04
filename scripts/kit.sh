@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.7.0"
+KIT_VERSION="1.8.0"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -23,13 +23,13 @@ KIT_LATEST=/etc/kit/latest-version
 
 # Проверенные версии: kit panel update ставит именно их, kit check предупреждает о других.
 # Суммы архива панели и x-ui.sh сверяет tools/release.sh с официальными (перед каждым выпуском).
-XUI_PIN="v3.11.0"
+XUI_PIN="v3.12.0"
 XRAY_PIN="v26.11.9"
 declare -A XUI_TARBALL_SHA256=(
-  [amd64]=0ddfa4702f595442e2962acd81addc768fdacaa4ff2672c971a0463dae744916
-  [arm64]=f50b4c30fd919d018f2f4c3d8db53a4ca027503d581328727770afb116a79d90
+  [amd64]=1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2
+  [arm64]=0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3
 )
-XUI_SH_SHA256=26c229d5fb3b184e81581b4b223b801582ca7cf5908aaedeb8d1c7c70ad4cc25
+XUI_SH_SHA256=dab9bd27efcf6d00092da2ea8bf9d56f17aab08745e1264c41da2df60523b0d0
 
 if [[ -t 1 ]]; then
   G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'
@@ -149,8 +149,8 @@ api() { # METHOD path [json]
 # и второй сервер клиента не узнаёт (проверено 2026-09-27). Поэтому к первому AmneziaWG
 # подключаем основную запись, а ко второму – запись-«двойник» «имя-awg» с подпиской «<id>-awg»
 # (subId в 3X-UI обязан быть уникальным) и теми же лимитами; kit-sub подмешивает её в Clash.
-awg_ids() { api GET inbounds/list | jq -r '[.[] | select(.protocol == "amneziawg") | .id] | sort | .[]'; }
-non_awg_ids() { api GET inbounds/list | jq -c '[.[] | select(.protocol != "amneziawg") | .id]'; }
+awg_ids() { inbounds_list | jq -r '[.[] | select(.protocol == "amneziawg") | .id] | sort | .[]'; }
+non_awg_ids() { inbounds_list | jq -c '[.[] | select(.protocol != "amneziawg") | .id]'; }
 
 awg_attach() { # имя subId [лимит-байт] [срок-мс] [устройств]
   local name=$1 sid=$2 total=${3:-0} exp=${4:-0} lim=${5:-0} n=1 id email have
@@ -172,7 +172,97 @@ awg_attach() { # имя subId [лимит-байт] [срок-мс] [устро�
   done
 }
 
-clients() { api GET clients/list | jq -c 'if type == "array" then . else .clients end'; }
+# Прямые чтения базы панели: схема sqlite у 3X-UI стабильна годами, а токен и эндпоинты API – нет.
+# Записи по-прежнему идут через API (панель сама пишет в ту же базу синхронно), а вот чтения –
+# самые частые операции kit – больше не зависят от жизнеспособности API.
+XUI_DB=${XUI_DB:-/etc/x-ui/x-ui.db}
+
+# Список подключений в формате inbounds_list: те же ключи, enable – булев.
+db_inbounds() {
+  python3 - "$XUI_DB" <<'PY'
+import json, sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+db.row_factory = sqlite3.Row
+cols = [r[1] for r in db.execute("PRAGMA table_info(inbounds)")]
+out = []
+for r in db.execute("SELECT * FROM inbounds"):
+    d = {}
+    for c in cols:
+        v = r[c]
+        if v is None:
+            continue
+        # camelCase как в API панели
+        key = {"user_id": "userId", "sub_sort_index": "subSortIndex", "exclude_from_sub": "excludeFromSub",
+               "expiry_time": "expiryTime", "traffic_reset": "trafficReset", "traffic_reset_day": "trafficResetDay",
+               "last_traffic_reset_time": "lastTrafficResetTime", "stream_settings": "streamSettings"}.get(c, c)
+        if c in ("settings", "stream_settings", "sniffing") and isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                pass
+        d[key] = bool(v) if c == "enable" else v
+    out.append(d)
+print(json.dumps(out, separators=(",", ":")))
+PY
+}
+
+# Пользователи в формате api GET clients/list: поля подключений из inbounds.settings.clients,
+# лимиты и счётчики – из client_traffics (одна строка на email), inboundIds собираются по всем подключениям.
+# Реплика только того, что читает kit: email, subId, uuid, flow, enable, inboundIds, used, seen, totalGB, expiryTime, limitIp.
+db_clients() {
+  python3 - "$XUI_DB" <<'PY'
+import json, sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+merged = {}
+order = []
+for iid, settings in db.execute("SELECT id, settings FROM inbounds"):
+    try:
+        cl = json.loads(settings).get("clients", [])
+    except (ValueError, AttributeError):
+        continue
+    for c in cl:
+        email = c.get("email")
+        if not email:
+            continue
+        if email not in merged:
+            merged[email] = dict(c)
+            merged[email]["uuid"] = c.get("id", "")
+            merged[email]["inboundIds"] = []
+            order.append(email)
+        merged[email]["inboundIds"].append(iid)
+        # поля, которых нет в первой записи (разные протоколы несут разное), добираем из остальных
+        for k, v in c.items():
+            if k not in merged[email] and v not in ("", None):
+                merged[email][k] = v
+traf = {}
+for r in db.execute("SELECT inbound_id, enable, email, up, down, expiry_time, total, last_online FROM client_traffics"):
+    traf[r[2]] = r
+out = []
+for email in order:
+    m = merged[email]
+    t = traf.get(email)
+    if t:
+        m["enable"] = bool(t[1])
+        m["used"] = (t[3] or 0) + (t[4] or 0)
+        m["expiryTime"] = t[5] or m.get("expiryTime", 0) or 0
+        m["totalGB"] = t[6] or m.get("totalGB", 0) or 0
+        m["seen"] = t[7] or 0
+    else:
+        m["used"] = 0
+        m["seen"] = 0
+        m["totalGB"] = m.get("totalGB", 0) or 0
+        m["expiryTime"] = m.get("expiryTime", 0) or 0
+        m["enable"] = bool(m.get("enable", True))
+    m["limitIp"] = m.get("limitIp", 0) or 0
+    out.append(m)
+print(json.dumps(out, separators=(",", ":")))
+PY
+}
+
+# Чтение списка подключений: напрямую из базы, API – только если база недоступна.
+inbounds_list() { db_inbounds 2>/dev/null || api GET inbounds/list; }
+
+clients() { db_clients 2>/dev/null || api GET clients/list | jq -c 'if type == "array" then . else .clients end'; }
 client() { clients | jq -c --arg e "$1" 'map(select(.email == $e))[0] // empty'; }
 # Все записи пользователя: основная и «двойники» для AmneziaWG («имя-awgN»).
 emails_of() { clients | jq -r --arg e "$1" '.[] | select(.email == $e or ((.email | startswith($e + "-awg")) and (.email[($e | length) + 4:] | test("^[0-9]*$")))) | .email'; }
@@ -292,7 +382,7 @@ cmd_add() {
     limitIp: $ip, enable: true, flow: "xtls-rprx-vision", comment: "kit"}, inboundIds: $ids}')
   api POST clients/add "$body" >/dev/null
   awg_attach "$name" "$sid" "$(gb_bytes "$gb")" "$(days_ms "$days")" "$devices"
-  say "Пользователь $name добавлен во все протоколы ($(api GET inbounds/list | jq length))$( ((gb)) && echo ", лимит $gb ГБ")$( ((days)) && echo ", на $days дн")."
+  say "Пользователь $name добавлен во все протоколы ($(inbounds_list | jq length))$( ((gb)) && echo ", лимит $gb ГБ")$( ((days)) && echo ", на $days дн")."
   show_link "$name" "$sid"
 }
 
@@ -612,6 +702,7 @@ ExecStart=/usr/bin/python3 /usr/local/lib/kit-sub/kit_sub.py
 Restart=on-failure
 RestartSec=5
 DynamicUser=yes
+SupplementaryGroups=kit
 LoadCredential=config.json:/etc/kit-sub/config.json
 ${1:+LoadCredential=cert.pem:$1}
 ${2:+LoadCredential=key.pem:$2}
@@ -773,6 +864,7 @@ cmd_update() {
       # LoadCredential появился в systemd 247: на более старой юнит без root не запустится, оставляем прежний.
       warn "systemd $sysv старше 247: юнит kit-sub не меняю (подписка работает как раньше). Лучше перейти на Ubuntu 22.04+ или Debian 11+."
     else
+      kit_group_ensure
       kit_sub_unit "$c" "$k" >/etc/systemd/system/kit-sub.service
       [[ -n $c ]] && echo '19 4 * * * root systemctl restart kit-sub >/dev/null 2>&1' >/etc/cron.d/kit-sub-cert
     fi
@@ -855,7 +947,7 @@ inbound_listens() { # порт tcp|udp|both
 
 inbounds_down() { # [список-json] → «имя<TAB>порт<TAB>сеть» включённых подключений, чей порт никто не слушает
   local list=${1:-} name port proto net
-  [[ -n $list ]] || list=$(api GET inbounds/list)
+  [[ -n $list ]] || list=$(inbounds_list)
   while IFS=$'\t' read -r name port proto; do
     [[ -n $name ]] || continue
     net=$(port_net "$proto")
@@ -893,7 +985,7 @@ check_xray() {
   pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
   if [[ $pid =~ ^[1-9][0-9]*$ ]] && pgrep -P "$pid" '^xray-linux-' >/dev/null 2>&1; then c_ok "ядро Xray запущено"
   else c_bad xray "ядро Xray не запущено (причина в журнале: tail -n 30 /var/log/x-ui/3xui.log)"; fi
-  list=$(api GET inbounds/list 2>/dev/null) || return 0
+  list=$(inbounds_list 2>/dev/null) || return 0
   while IFS=$'\t' read -r name port proto; do
     [[ -n $name ]] || continue
     net=$(port_net "$proto"); net=${net/both/tcp+udp}; total=$((total + 1))
@@ -906,7 +998,7 @@ check_xray() {
 # Подключения за nginx (слушают localhost): карта имён nginx должна совпадать с сайтами в подключениях
 # (serverNames у REALITY и XHTTP, fakeTlsDomain у MTProto), а 443/tcp – кто-то слушать.
 route_rows() { # «имя<TAB>порт» подключений за nginx
-  api GET inbounds/list 2>/dev/null | jq -r '.[] | select(.listen == "127.0.0.1")
+  inbounds_list 2>/dev/null | jq -r '.[] | select(.listen == "127.0.0.1")
     | (.streamSettings | if type == "string" then fromjson else . end) as $st | (.settings | if type == "string" then fromjson else . end) as $se
     | (if .remark == "REALITY" or .remark == "XHTTP" then $st.realitySettings.serverNames[0] elif .protocol == "mtproto" then $se.fakeTlsDomain else null end) as $n
     | select($n != null) | [$n, .port] | @tsv' 2>/dev/null
@@ -956,7 +1048,7 @@ check_services() {
   elif [[ -f $KIT_MANUAL ]]; then c_info "автообновление выключено вами (включить: kit → Автообновление)"
   else c_bad timer "автообновление не включено"; fi
   local novis
-  novis=$(api GET inbounds/list 2>/dev/null | jq -r '[.[] | select(.remark == "REALITY") | (.settings | if type == "string" then fromjson else . end).clients[]? | select((.flow // "") == "")] | length' 2>/dev/null || echo 0)
+  novis=$(inbounds_list 2>/dev/null | jq -r '[.[] | select(.remark == "REALITY") | (.settings | if type == "string" then fromjson else . end).clients[]? | select((.flow // "") == "")] | length' 2>/dev/null || echo 0)
   if [[ ${novis:-0} =~ ^[0-9]+$ ]] && ((novis > 0)); then c_info "у $novis польз. в REALITY не включён xtls-rprx-vision (включить: kit → Протоколы, порты и маскировка → Поток vision у REALITY)"; fi
   if limit_timer_enabled; then c_ok "проверка общего лимита трафика включена"
   else c_bad limit "проверка общего лимита трафика не включена (лимит у AmneziaWG считался бы отдельно)"; fi
@@ -1009,6 +1101,16 @@ check_exposure() {
     if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
       if ufw status | grep -Eq '^443/tcp +ALLOW'; then c_ok "ufw пропускает 443/tcp"; else c_bad "" "ufw не пропускает 443/tcp: ufw allow 443/tcp"; fi
     fi
+    # Сайт-заглушка на 80 (для проверки сертификата и как обычный HTTP) и на 8443 (alt-HTTPS).
+    local np
+    for np in 80 8443; do
+      grep -qE "^[[:space:]]*listen[[:space:]]+(\[::\]:)?$np([[:space:]]|;)" /etc/nginx/conf.d/kit.conf 2>/dev/null || continue
+      if ss -ltnH "sport = :$np" 2>/dev/null | grep -q .; then c_ok "порт $np/tcp слушается (сайт-заглушка)"
+      else c_bad svc:nginx "порт $np/tcp не слушается"; fi
+      if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        if ufw status | grep -Eq "^$np/tcp +ALLOW"; then c_ok "ufw пропускает $np/tcp"; else c_bad "" "ufw не пропускает $np/tcp: ufw allow $np/tcp"; fi
+      fi
+    done
   fi
   for f in /etc/x-ui/install-result.env /etc/kit/kit.env /etc/kit-sub/config.json /root/3x-ui.txt /root/cert/*/privkey.pem; do
     [[ -f $f ]] || continue
@@ -1060,7 +1162,7 @@ check_subscription() {
 
 check_masking() {
   local list line sni target host ips
-  list=$(api GET inbounds/list 2>/dev/null) || { c_bad "" "не удалось получить подключения из панели (панель не отвечает?)"; return 0; }
+  list=$(inbounds_list 2>/dev/null) || { c_bad "" "не удалось получить подключения из панели (панель не отвечает?)"; return 0; }
   while IFS=$'\t' read -r name sni target; do
     [[ -n $sni ]] || continue
     if [[ $target == 127.0.0.1:* ]]; then
@@ -1094,7 +1196,7 @@ check_stealth() {
     [[ $kind == reality && -n $sni && $sni =~ $SNI_BRAND_RE ]] || continue
     same_net "$sni" || c_warn "$remark: $sni – известный сайт на чужом IP не годится для маскировки. Лучше сосед по подсети: kit → Протоколы, порты и маскировка → Сменить сайт маскировки"
   done < <(sni_targets 2>/dev/null || true)
-  list=$(api GET inbounds/list 2>/dev/null) || return 0
+  list=$(inbounds_list 2>/dev/null) || return 0
   if jq -e 'any(.[]; .protocol == "hysteria" and .enable == true)' <<<"$list" >/dev/null && [[ -z $(hy_masq_state) ]]; then
     c_warn "Hysteria2 на посторонний HTTP/3-запрос отвечает не как сайт. Включить: kit → Протоколы, порты и маскировка → Hysteria2: ответ чужим запросам"
   fi
@@ -1105,9 +1207,28 @@ check_stealth() {
   [[ -z $names ]] || c_warn "$names открыты на своих портах и на посторонний запрос отвечают пустой страницей. Не нужны? kit → Протоколы, порты и маскировка → Выключить или включить протокол (режим «всё на 443» прячет их за сайтом)"
 }
 
+# Консистентность каскада: шаблон в панели, живой конфиг ядра и резервный файл для подписок
+# должны согласовываться. Рассинхрон возможен, если правку шаблона панель не применила или обновление панели его затирает.
+check_cascade() {
+  systemctl is-active -q x-ui || return 0
+  local tpl live f=/etc/kit/cascade-fallback
+  tpl=$(xray_tpl_get 2>/dev/null | jq -c '[.xraySetting.outbounds[]? | select(.tag == "cascade")] | length' 2>/dev/null || echo 0)
+  live=$(jq -c '[.outbounds[]? | select(.tag == "cascade")] | length' /usr/local/x-ui/bin/config.json 2>/dev/null || echo 0)
+  if [[ ${tpl:-0} == 0 && ${live:-0} == 0 ]]; then return 0; fi # каскад выключен – проверять нечего
+  if [[ ${tpl:-0} -gt 0 && ${live:-0} -gt 0 ]]; then c_ok "каскад в шаблоне и в живом конфиге ядра согласован"
+  elif [[ ${tpl:-0} -gt 0 ]]; then c_bad "" "каскад есть в шаблоне панели, но не в живом конфиге Xray – трафик идёт напрямую! Перепримените: kit cascade off, затем on со ссылкой"
+  else c_bad "" "каскад есть в живом конфиге Xray, но не в шаблоне панели – при следующей перегенерации конфига он пропадёт. Перепримените: kit cascade off, затем on со ссылкой"; fi
+  # Резервный файл: при включённом каскаде подписки ждут его читаемым для группы kit.
+  if [[ ${tpl:-0} -gt 0 ]]; then
+    if [[ ! -s $f ]]; then c_warn "каскад включён, но резервного файла $f нет – в подписках не будет профиля «Резерв · напрямую». Лечится: kit update --force"
+    elif [[ $(stat -c '%G' "$f" 2>/dev/null) != kit || $(stat -c '%A' "$f" 2>/dev/null) != ????r????? ]]; then c_warn "$f нечитаем группой kit – резервный профиль не попадёт в подписки. Лечится: kit update --force"
+    fi
+  fi
+}
+
 run_checks() {
   CHECK_BAD=0; CHECK_WARN=0; CHECK_FIX=()
-  check_services; check_xray; check_routes; check_grace; check_mtproto; check_versions; check_cert; check_exposure; check_subscription; check_masking; check_stealth; check_system
+  check_services; check_xray; check_cascade; check_routes; check_grace; check_mtproto; check_versions; check_cert; check_exposure; check_subscription; check_masking; check_stealth; check_system
 }
 
 # kit check --deep: подключения проверяются так, как это делает клиент, – с самого сервера.
@@ -1117,7 +1238,7 @@ run_checks() {
 # Отпечаток сертификата Hysteria2 из самого подключения: в ссылке его может не быть (сертификат Let's Encrypt или свой).
 deep_hy_pin() {
   local f
-  f=$(api GET inbounds/list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then fromjson else . end).tlsSettings.certificates[0].certificateFile // empty' 2>/dev/null || true)
+  f=$(inbounds_list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then fromjson else . end).tlsSettings.certificates[0].certificateFile // empty' 2>/dev/null || true)
   [[ -r $f ]] && openssl x509 -in "$f" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
   return 0
 }
@@ -1653,7 +1774,7 @@ nearby_sites() {
 
 # Подключения, у которых есть сайт маскировки: id, вид (reality, mtproto, self – свой домен), название, сайт.
 sni_targets() {
-  api GET inbounds/list | jq -r '.[] | (.streamSettings | if type == "string" then fromjson else . end) as $s
+  inbounds_list | jq -r '.[] | (.streamSettings | if type == "string" then fromjson else . end) as $s
     | (.settings | if type == "string" then fromjson else . end) as $c
     | if .protocol == "vless" and $s.security == "reality" then
         [.id, (if (($s.realitySettings.target // "") | startswith("127.0.0.1:")) then "self" else "reality" end), .remark, ($s.realitySettings.serverNames[0] // "")]
@@ -1662,7 +1783,7 @@ sni_targets() {
 }
 
 sni_body() { # id вид новый-сайт [льготные имена, JSON-массив] → тело для inbounds/update
-  api GET inbounds/list | jq -c --argjson id "$1" --arg k "$2" --arg n "$3" --argjson g "${4:-[]}" '.[] | select(.id == $id)
+  inbounds_list | jq -c --argjson id "$1" --arg k "$2" --arg n "$3" --argjson g "${4:-[]}" '.[] | select(.id == $id)
     | (.streamSettings | if type == "string" then fromjson else . end) as $s
     | (.settings | if type == "string" then fromjson else . end) as $c
     | (if $k == "reality" then ($s | .realitySettings.serverNames = ([$n] + ($g - [$n])) | .realitySettings.target = ($n + ":443")) else $s end) as $s2
@@ -1725,7 +1846,7 @@ grace_save() { # < строки
   jq -R -s -c 'split("\n") | map(select(length > 0) | split("\t") | {name: .[0], inbound_id: (.[1] | tonumber), until: (.[2] | tonumber)})' <<<"$rows" >"$tmp" \
     && chmod 600 "$tmp" && mv -f "$tmp" "$SNI_GRACE" || { rm -f "$tmp"; return 1; }
   [[ -d ${SNI_GRACE_SUB%/*} ]] || return 0
-  map=$(api GET inbounds/list | jq -c --argjson r "$(grace_to_json <<<"$rows")" '
+  map=$(inbounds_list | jq -c --argjson r "$(grace_to_json <<<"$rows")" '
     [.[] | {id, p: ((.streamSettings | if type == "string" then (try fromjson catch {}) else . end).realitySettings.serverNames[0]? // "")}] as $ps
     | reduce $r[] as $e ({}; (($ps | map(select(.id == $e.inbound_id))[0].p) // "") as $p
         | if ($p | test("\\A[A-Za-z0-9.-]{1,253}\\z")) and $p != $e.name and (has($e.name) | not) then .[$e.name] = $p else . end)') || return 1
@@ -2039,7 +2160,7 @@ mt_host_ok() { # группы hosts подключения (JSON) → 0, есл�
 mt_rekey() {
   local row email sec rec n=0 dom
   [[ ${SINGLE:-no} == yes ]] || return 0
-  row=$(mt_row "$(api GET inbounds/list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || return 0
+  row=$(mt_row "$(inbounds_list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || return 0
   dom=$(jq -r '(.settings | if type == "string" then fromjson else . end).fakeTlsDomain' <<<"$row")
   while IFS=$'\t' read -r email sec; do
     [[ -n $email ]] || continue
@@ -2057,7 +2178,7 @@ mt_rekey() {
 mt_sync() { # [restore]
   local mode=${1:-} row id addr groups g
   [[ ${SINGLE:-no} == yes ]] || return 0
-  row=$(mt_row "$(api GET inbounds/list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || return 0
+  row=$(mt_row "$(inbounds_list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || return 0
   id=$(jq -r '.id' <<<"$row"); addr=${LINK_HOST:-$HOST}
   [[ $id =~ ^[0-9]+$ && $addr =~ ^[A-Za-z0-9.-]{1,253}$ ]] || return 1
   groups=$(api GET "hosts/byInbound/$id")
@@ -2078,7 +2199,7 @@ mt_sync() { # [restore]
 mt_needs() {
   [[ ${SINGLE:-no} == yes ]] || return 1
   (
-    row=$(mt_row "$(api GET inbounds/list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || exit 1
+    row=$(mt_row "$(inbounds_list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || exit 1
     [[ -z $(mt_stale "$row") ]] || exit 0
     groups=$(api GET "hosts/byInbound/$(jq -r '.id' <<<"$row")")
     ! mt_host_ok "$groups"
@@ -2158,7 +2279,7 @@ PY
 check_mtproto() {
   local list row pid groups stale port dom sec rc
   systemctl is-active -q x-ui || return 0 # про службу сказано выше
-  list=$(api GET inbounds/list 2>/dev/null) || return 0
+  list=$(inbounds_list 2>/dev/null) || return 0
   row=$(mt_row "$list"); [[ -n $row ]] || return 0
   [[ $(jq -r '.enable' <<<"$row") == true ]] || { c_info "MTProto выключен: kit → Протоколы, порты и маскировка → Выключить или включить протокол"; return 0; }
   pid=$(systemctl show -p MainPID --value x-ui 2>/dev/null || true)
@@ -2205,7 +2326,7 @@ port_net() { # protocol → tcp|udp|both
 
 port_show() {
   local list
-  list=$(api GET inbounds/list)
+  list=$(inbounds_list)
   say "Порты подключений"
   jq -r '.[] | [.remark, .port, .protocol, .listen] | @tsv' <<<"$list" | while IFS=$'\t' read -r name port proto listen; do
     if [[ $listen == 127.0.0.1 ]]; then printf '  %-14s %-6s %s\n' "$name" "$port" "внутренний (за nginx на 443)"
@@ -2219,7 +2340,7 @@ port_set() { # имя порт
   local name=${1:-} new=${2:-} list row id old proto listen net body
   [[ -n $name && $new =~ ^[0-9]{1,5}$ ]] || die "kit port set имя порт, например: kit port set REALITY 8443"
   new=$((10#$new)); ((new >= 1 && new <= 65535)) || die "Порт: число от 1 до 65535."
-  list=$(api GET inbounds/list)
+  list=$(inbounds_list)
   row=$(jq -c --arg n "${name,,}" '[.[] | select((.remark | ascii_downcase) == $n)][0] // empty' <<<"$list")
   [[ -n $row ]] || die "Нет подключения «$name». Список: kit → Протоколы, порты и маскировка → Показать протоколы и порты"
   id=$(jq -r '.id' <<<"$row"); old=$(jq -r '.port' <<<"$row"); proto=$(jq -r '.protocol' <<<"$row"); listen=$(jq -r '.listen' <<<"$row")
@@ -2272,7 +2393,7 @@ port_ufw() { # allow|delete порт tcp|udp|both
 reality_add() { # [порт]
   local want=${1:-} list base id port="" keys sid settings stream body c n=0 tries bid
   [[ -z $want || $want =~ ^[0-9]{1,5}$ ]] || die "kit reality add [порт], например: kit reality add 24443"
-  list=$(api GET inbounds/list)
+  list=$(inbounds_list)
   jq -e 'any(.[]; .remark == "REALITY-2")' <<<"$list" >/dev/null && die "REALITY-2 уже есть. Порт: kit → Протоколы, порты и маскировка → Показать протоколы и порты, смена: → Сменить порт протокола"
   base=$(jq -c '[.[] | select(.remark == "REALITY")][0] // empty' <<<"$list")
   [[ -n $base ]] || die "На сервере нет подключения REALITY, на которое можно опереться."
@@ -2303,7 +2424,7 @@ reality_add() { # [порт]
     settings: $s, streamSettings: $st, sniffing: "{\"enabled\":true,\"destOverride\":[\"http\",\"tls\",\"quic\"],\"metadataOnly\":false,\"routeOnly\":false}", expiryTime: 0, total: 0}')
   api POST inbounds/add "$body" >/dev/null
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then ufw allow "$port/tcp" >/dev/null; fi
-  id=$(api GET inbounds/list | jq -r '[.[] | select(.remark == "REALITY-2")][0].id')
+  id=$(inbounds_list | jq -r '[.[] | select(.remark == "REALITY-2")][0].id')
   [[ $id =~ ^[0-9]+$ ]] || die "Панель не создала REALITY-2."
   # Тем же пользователям, что есть на основном REALITY (двойники AmneziaWG и Telegram не подключаются к нему).
   bid=$(jq -r '.id' <<<"$base")
@@ -2378,12 +2499,12 @@ PY
 
 # ---------- Hysteria2: ответ сайтом на чужой HTTP/3-запрос (masquerade) ----------
 
-hy_masq_state() { api GET inbounds/list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then fromjson else . end).hysteriaSettings.masquerade.type // empty' 2>/dev/null || true; }
+hy_masq_state() { inbounds_list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then fromjson else . end).hysteriaSettings.masquerade.type // empty' 2>/dev/null || true; }
 
 hy_masq() { # on|off
   local act=${1:-} id page
   [[ $act == on || $act == off ]] || die "kit net masq on|off"
-  id=$(api GET inbounds/list | jq -r '[.[] | select(.protocol == "hysteria")][0].id // empty')
+  id=$(inbounds_list | jq -r '[.[] | select(.protocol == "hysteria")][0].id // empty')
   [[ -n $id ]] || die "На сервере нет Hysteria2."
   if [[ $act == on ]]; then
     # Байт в байт как у nginx (с последним переводом строки).
@@ -2864,7 +2985,7 @@ inbound_body_of() { # строка подключения (json) → тело д
 inbound_patch() { # id фильтр-jq [аргументы jq...]: меняет подключение, ошибка – код возврата, не выход
   local id=$1 filter=$2 row new list before
   shift 2
-  list=$(api GET inbounds/list)
+  list=$(inbounds_list)
   row=$(jq -c --argjson id "$id" '.[] | select(.id == $id)' <<<"$list")
   [[ -n $row ]] || return 1
   new=$(jq -c "$@" "$filter" <<<"$row") || return 1
@@ -2875,7 +2996,7 @@ inbound_patch() { # id фильтр-jq [аргументы jq...]: меняет 
 
 net_show() {
   local list name port proto listen en sni fp shown_reality2=no mark note fpl=""
-  list=$(api GET inbounds/list)
+  list=$(inbounds_list)
   printf '%s %s %s %s\n' "$(padr Протоколы 22)" "$(padr Порт 12)" "$(padr Статус 8)" "Заметка"
   {
     while IFS='|' read -r name port proto listen en sni fp; do
@@ -2908,7 +3029,7 @@ net_toggle() { # on|off имя [-y]
   shift
   [[ -n ${1:-} ]] || die "kit net $act имя (например: kit net $act vmess-ws). Список: kit net"
   name=$(net_resolve "$1"); [[ ${2:-} == -y || ${2:-} == --yes ]] && yes=yes
-  row=$(api GET inbounds/list | jq -c --arg n "${name,,}" '[.[] | select((.remark | ascii_downcase) == $n)][0] // empty')
+  row=$(inbounds_list | jq -c --arg n "${name,,}" '[.[] | select((.remark | ascii_downcase) == $n)][0] // empty')
   if [[ -z $row ]]; then
     if [[ $name == REALITY-2 && $act == on ]]; then reality_add; return; fi
     die "Нет подключения «$name». Список: kit → Протоколы, порты и маскировка → Показать протоколы и порты"
@@ -2942,14 +3063,14 @@ net_fp() { # отпечаток
   [[ -n $f ]] || die "kit net fp отпечаток (chrome, firefox, safari, edge, ios, android, qq, 360, random, randomized)"
   f=${f,,}
   [[ $f =~ ^(chrome|firefox|safari|edge|ios|android|qq|360|random|randomized)$ ]] || die "Неизвестный отпечаток «$f». Доступны: chrome, firefox, safari, edge, ios, android, qq, 360, random, randomized."
-  old=$(api GET inbounds/list | jq -r '[.[] | (.streamSettings | if type == "string" then fromjson else . end) | (.realitySettings.settings.fingerprint // .tlsSettings.settings.fingerprint // empty)][0] // "?"')
+  old=$(inbounds_list | jq -r '[.[] | (.streamSettings | if type == "string" then fromjson else . end) | (.realitySettings.settings.fingerprint // .tlsSettings.settings.fingerprint // empty)][0] // "?"')
   while read -r id; do
     inbound_patch "$id" '.streamSettings |= ((if type == "string" then fromjson else . end)
       | (if .realitySettings.settings then .realitySettings.settings.fingerprint = $f else . end)
       | (if .tlsSettings.settings then .tlsSettings.settings.fingerprint = $f else . end)
       | (if .externalProxy then .externalProxy |= map(if has("fingerprint") then .fingerprint = $f else . end) else . end))' --arg f "$f" \
       && n=$((n + 1))
-  done < <(api GET inbounds/list | jq -r '.[] | select((.streamSettings | if type == "string" then fromjson else . end) | (.security == "reality" or .security == "tls")) | .id')
+  done < <(inbounds_list | jq -r '.[] | select((.streamSettings | if type == "string" then fromjson else . end) | (.security == "reality" or .security == "tls")) | .id')
   say "Отпечаток $old → ${B}$f${N}, обновлено подключений: $n."
   echo "Подписка обновится сама; вручную сохранённые ссылки замените (kit → Пользователи → Показать ссылки)."
   [[ ${KIT_IN_MENU:-} == 1 ]] || echo "Вернуть прежний: kit → Протоколы, порты и маскировка → Сменить отпечаток клиента."
@@ -3028,6 +3149,10 @@ cascade_tpl_patch() { # шаблон-json [outbound-json] – вставить/�
   fi
 }
 
+# Группа, через которую kit-sub (непривилегированный DynamicUser) читает резервную ссылку каскада.
+# В мир файл не открываем: это учётные данные, хоть и клиентские.
+kit_group_ensure() { getent group kit >/dev/null 2>&1 || groupadd -r kit 2>/dev/null || groupadd kit 2>/dev/null || true; }
+
 # Резервная ссылка для подписок собирается из живого каскадного outbound – не из того, что когда-то
 # вводил пользователь. Поэтому файл появляется и там, где каскад включён старыми версиями kit,
 # и не расходится с реальным конфигом. Без каскада файла быть не должно.
@@ -3051,8 +3176,11 @@ PY
 )
   [[ -n $link ]] || return 0
   install -d -m 755 /etc/kit
-  [[ $(cat /etc/kit/cascade-fallback 2>/dev/null) == "$link" ]] || { printf '%s
-' "$link" > /etc/kit/cascade-fallback; chmod 600 /etc/kit/cascade-fallback; }
+  [[ $(cat /etc/kit/cascade-fallback 2>/dev/null) == "$link" ]] || printf '%s\n' "$link" > /etc/kit/cascade-fallback
+  # kit-sub работает без root: файл должен быть читаем группой kit, иначе резерв молча не попадёт в подписки.
+  kit_group_ensure
+  chgrp kit /etc/kit/cascade-fallback 2>/dev/null || true
+  chmod 640 /etc/kit/cascade-fallback
 }
 
 cascade_state() { xray_tpl_get | jq -c '.xraySetting.outbounds[] | select(.tag == "cascade") | {address: .settings.vnext[0].address, port: .settings.vnext[0].port}' 2>/dev/null | head -1; }
@@ -3259,6 +3387,133 @@ cascade_export() {
   say "${D}Лимиты пользователя cascade (kit user limit cascade --gb N) ограничивают суммарный трафик каскада.${N}"
 }
 
+# ---------- сайт-заглушка на 80 и 8443 ----------
+
+port_listening() { ss -H -ln"${2:0:1}" "sport = :$1" 2>/dev/null | grep -q .; }
+
+# acme.sh по умолчанию продлевает сертификат в standalone-режиме и занимает порт 80.
+# Когда на 80 стоит наша заглушка, проверка должна идти через webroot.
+decoy_acme_webroot() {
+  local acme=/root/.acme.sh/acme.sh conf dom have_ip=no ip_ecc=no domain=""
+  local -a ecc=()
+  install -d -m 755 /var/www/kit/.well-known/acme-challenge
+  domain=$(panel_conf_py info "$PANEL_CONF" 2>/dev/null | awk '{print $1}') || true
+  for conf in /root/.acme.sh/*/*.conf; do
+    [[ -f $conf ]] || continue
+    dom=$(sed -n "s/^Le_Domain='\(.*\)'$/\1/p" "$conf" | head -n 1)
+    if [[ $dom == "$HOST" ]]; then
+      have_ip=yes
+      [[ $conf == *_ecc/* ]] && ip_ecc=yes
+    fi
+    [[ -n $dom && ( $dom == "$HOST" || ( -n $domain && $dom == "$domain" ) ) ]] || continue
+    grep -qxF "Le_Webroot='/var/www/kit'" "$conf" \
+      || sed -i "s|^Le_Webroot=.*|Le_Webroot='/var/www/kit'|" "$conf"
+  done
+  if [[ -x $acme && $have_ip == yes && $HOST =~ ^[0-9.]+$ && -s /root/cert/ip/fullchain.pem ]]; then
+    [[ $ip_ecc == yes ]] && ecc=(--ecc)
+    "$acme" --install-cert -d "$HOST" "${ecc[@]}" \
+      --key-file /root/cert/ip/privkey.pem \
+      --fullchain-file /root/cert/ip/fullchain.pem \
+      --reloadcmd "systemctl restart x-ui >/dev/null 2>&1 || true; systemctl reload nginx >/dev/null 2>&1 || true" \
+      >/dev/null 2>&1 || true
+  fi
+}
+
+# Добавляет в kit.conf сайт-заглушку на 80 (ACME + переход на HTTPS) и, если порт свободен,
+# на 8443. Идемпотентно; чужие процессы с этих портов не вытесняет.
+decoy_sync() {
+  local conf=$PANEL_CONF cert key ngx_ver h2 h2on
+  local add80=no add8443=no own80=no own8443=no
+  [[ ${SINGLE:-no} == yes && -f $conf ]] || { say "Сайт-заглушка на 80/8443 работает только в режиме «всё на 443»."; return 0; }
+  [[ -s /var/www/kit/index.html ]] || die "Нет /var/www/kit/index.html – сначала запустите установщик."
+  cert=$(awk '$1 == "ssl_certificate" {sub(/;$/, "", $2); print $2; exit}' "$conf")
+  key=$(awk '$1 == "ssl_certificate_key" {sub(/;$/, "", $2); print $2; exit}' "$conf")
+  [[ -s $cert && -s $key ]] || die "В $conf не нашёлся сертификат для сайта-заглушки."
+  grep -qE '^[[:space:]]*listen[[:space:]]+(\[::\]:)?80([[:space:]]|;)' "$conf" && own80=yes
+  grep -qE '^[[:space:]]*listen[[:space:]]+(\[::\]:)?8443([[:space:]]|;)' "$conf" && own8443=yes
+  if [[ $own80 == no ]]; then
+    if port_listening 80 tcp; then warn "Порт 80/tcp занят чужой программой – сайт-заглушка на нём не включена."
+    else add80=yes; fi
+  fi
+  if [[ $own8443 == no ]]; then
+    if port_listening 8443 tcp; then warn "Порт 8443/tcp занят чужой программой (возможно, вашим сайтом) – сайт-заглушка на нём не включена."
+    else add8443=yes; fi
+  fi
+  if [[ $add80 == no && $add8443 == no ]]; then
+    [[ $own80 == yes ]] && decoy_acme_webroot
+    if [[ $own80 == yes || $own8443 == yes ]]; then say "Сайт-заглушка на 80/8443 уже настроена."
+    else say "Порты 80 и 8443 заняты – сайт-заглушку добавлять некуда."; fi
+    return 0
+  fi
+
+  ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
+  h2=http2; h2on=""
+  if [[ -n $ngx_ver && $(printf '%s\n1.25.1\n' "$ngx_ver" | sort -V | head -1) == 1.25.1 ]]; then
+    h2=""; h2on=$'\n    http2 on;'
+  fi
+  local tmp bak
+  tmp=$(mktemp); bak=$(mktemp)
+  cp -p "$conf" "$bak"
+  cp "$conf" "$tmp"
+  if [[ $add80 == yes ]]; then
+    cat >>"$tmp" <<NGX
+
+# HTTP: только ACME-проверка и редирект на HTTPS. Сайт-заглушка живёт на 443 и 8443.
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    server_tokens off;
+    access_log off;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/kit;
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+NGX
+  fi
+  if [[ $add8443 == yes ]]; then
+    cat >>"$tmp" <<NGX
+
+server {
+    listen 8443 ssl${h2:+ $h2};
+    listen [::]:8443 ssl${h2:+ $h2};
+    server_name _;${h2on}
+    ssl_certificate $cert;
+    ssl_certificate_key $key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log off;
+    location / {
+        root /var/www/kit;
+        index index.html;
+    }
+}
+NGX
+  fi
+  cat "$tmp" >"$conf"
+  if ! nginx -t >/dev/null 2>&1 || ! systemctl reload nginx; then
+    cat "$bak" >"$conf"; rm -f "$tmp" "$bak"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+    die "nginx не принял блоки сайта-заглушки – всё вернул."
+  fi
+  rm -f "$tmp" "$bak"
+  [[ $add80 == yes ]] && decoy_acme_webroot
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    [[ $add80 == yes ]] && ufw allow 80/tcp >/dev/null 2>&1 || true
+    [[ $add8443 == yes ]] && ufw allow 8443/tcp >/dev/null 2>&1 || true
+  fi
+  [[ -f /etc/cron.d/kit-nginx-reload ]] || echo '17 4 * * * root systemctl reload nginx >/dev/null 2>&1' >/etc/cron.d/kit-nginx-reload
+  local where=""
+  [[ $add80 == yes ]] && where=80
+  [[ $add8443 == yes ]] && where=${where:+$where, }8443
+  say "Сайт-заглушка включена на порту $where."
+}
+
 cmd_net() {
   local sub=${1:-}
   [[ -z $sub ]] || shift
@@ -3279,8 +3534,9 @@ cmd_net() {
     split) net_split "$@" ;;
     direct) net_direct "$@" ;;
     keys) net_keys "$@" ;;
+    decoy) decoy_sync ;;
     vision) case ${1:-} in on) cmd_vision --all ;; off) cmd_vision --all off ;; *) die "kit net vision on|off" ;; esac ;;
-    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off]" ;;
+    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off | decoy]" ;;
   esac
 }
 
@@ -3384,12 +3640,12 @@ menu_users() {
 
 pick_proto() { # PICK = название подключения (в том числе ещё не созданный REALITY-2)
   local -a names=(); local i n en
-  mapfile -t names < <(api GET inbounds/list | jq -r '.[] | [.remark, (if .enable then "вкл" else "выкл" end)] | @tsv')
+  mapfile -t names < <(inbounds_list | jq -r '.[] | [.remark, (if .enable then "вкл" else "выкл" end)] | @tsv')
   names+=("REALITY-2"$'\t'"создать")
   i=0
   for n in "${names[@]}"; do
     i=$((i + 1))
-    if [[ $n == REALITY-2$'\t'* ]] && api GET inbounds/list | jq -e 'any(.[]; .remark == "REALITY-2")' >/dev/null; then names[i-1]=""; i=$((i)); continue; fi
+    if [[ $n == REALITY-2$'\t'* ]] && inbounds_list | jq -e 'any(.[]; .remark == "REALITY-2")' >/dev/null; then names[i-1]=""; i=$((i)); continue; fi
     printf '  %2d  %-16s %s\n' "$i" "${n%%$'\t'*}" "${n#*$'\t'}"
   done
   ask_num "Номер: "
@@ -3411,7 +3667,7 @@ n_port() { local p; pick_proto || return 0; p=$PICK; ask_num "Новый пор�
 n_toggle() {
   local en
   pick_proto || return 0
-  en=$(api GET inbounds/list | jq -r --arg n "$PICK" '[.[] | select(.remark == $n)][0].enable // "none"')
+  en=$(inbounds_list | jq -r --arg n "$PICK" '[.[] | select(.remark == $n)][0].enable // "none"')
   case $en in
     true) net_toggle off "$PICK" ;;
     false) net_toggle on "$PICK" ;;
@@ -3482,8 +3738,8 @@ menu_net() {
   local c
   while :; do
     echo
-    box "Протоколы, порты и маскировка" "1. Показать протоколы и порты" "2. Сменить сайт маскировки" "3. Сменить порт протокола" "4. Выключить или включить протокол" "5. Сменить отпечаток клиента" "6. Второй REALITY на высоком порту" "7. Панель и подписка: по IP или по домену" "8. Раздельная маршрутизация" "9. DNS в подписках (против утечек)" "10. Hysteria2: ответ чужим запросам" "11. Убрать прежние имена сайта" "12. Поток vision у REALITY" "13. Каскад через зарубежный сервер" "14. SSH: вход только по ключам" "" "0. Назад"
-    ask_num "Выбор [0-14]: "; c=$REPLY
+    box "Протоколы, порты и маскировка" "1. Показать протоколы и порты" "2. Сменить сайт маскировки" "3. Сменить порт протокола" "4. Выключить или включить протокол" "5. Сменить отпечаток клиента" "6. Второй REALITY на высоком порту" "7. Панель и подписка: по IP или по домену" "8. Раздельная маршрутизация" "9. DNS в подписках (против утечек)" "10. Hysteria2: ответ чужим запросам" "11. Убрать прежние имена сайта" "12. Поток vision у REALITY" "13. Каскад через зарубежный сервер" "14. SSH: вход только по ключам" "15. Сайт-заглушка на 80 и 8443" "" "0. Назад"
+    ask_num "Выбор [0-15]: "; c=$REPLY
     case $c in
       1) run_action net_show; pause ;;
       2) run_action n_site; pause ;;
@@ -3499,6 +3755,7 @@ menu_net() {
       12) run_action n_vision; pause ;;
       13) run_action n_cascade; pause ;;
       14) run_action n_keys; pause ;;
+      15) run_action decoy_sync; pause ;;
       0 | "") return 0 ;;
       *) echo "Нет такого пункта." ;;
     esac
@@ -3661,11 +3918,15 @@ cmd_uninstall() { # [--yes] [--no-backup] [--dry-run]
     fi
   fi
 
-  # Порт 80 установщик открывал ради сертификата: если после уборки на нём никто не слушает, закрываем и его.
-  if command -v ufw >/dev/null 2>&1 && [[ " $sshp " != *" 80 "* ]] && ! ss -H -ltn 'sport = :80' 2>/dev/null | grep -q .; then
-    ufw delete allow 80/tcp >/dev/null 2>&1 || true
-    ufw delete allow 80 >/dev/null 2>&1 || true
-  fi
+  # Порты 80 и 8443 мы открывали под сайт-заглушку и сертификат: если после уборки на них
+  # никто не слушает, закрываем и их.
+  for p in 80 8443; do
+    [[ $p == 80 && " $sshp " == *" 80 "* ]] && continue
+    command -v ufw >/dev/null 2>&1 || break
+    ss -H -ltn "sport = :$p" 2>/dev/null | grep -q . && continue
+    ufw delete allow "$p/tcp" >/dev/null 2>&1 || true
+    ufw delete allow "$p" >/dev/null 2>&1 || true
+  done
 
   say "Удаляю файлы и сертификаты"
   # acme.sh убираем, только если там нет чужих сертификатов.
@@ -3700,6 +3961,7 @@ ${B}3X-UI KIT $KIT_VERSION${N} – команды (то же самое есть
   kit user …                 add, list, link, limit, on, off, del
   kit links [имя]            все ссылки на подключения (подписка, протоколы, Telegram)
   kit net …                  протоколы, порты, сайт маскировки, отпечаток
+  kit net decoy              сайт-заглушка на 80 и 8443 (если порты свободны)
   kit cascade …              каскад через зарубежный сервер: export, on, off, status
   kit check [--deep|--fix]   проверка сервера
   kit update [--panel]       обновление (--auto и --manual – автообновление)
@@ -3744,6 +4006,7 @@ case "$cmd_key" in
     (mt_sync) >/dev/null 2>&1 || true # ссылка MTProto в панели и секреты под нынешний сайт (1.2.1)
     (grace_cleanup) >/dev/null 2>&1 || true
     (cascade_fallback_sync) >/dev/null 2>&1 || true # резервная ссылка в подписки на серверах, где каскад включён старыми версиями
+    (decoy_sync) >/dev/null 2>&1 || true # сайт-заглушка на 80/8443 у установок, обновившихся с 1.7.0
     sub_extra_sync ;;
   "__mtproto "*) mt_sync "${2:-}" ;;
   "__applinks "*) app_links "${2:-}" ;;

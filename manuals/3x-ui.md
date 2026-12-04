@@ -41,8 +41,12 @@
 и разводит по секретным путям, а на всё прочее показывает сайт-заглушку. Заглушка своя у каждого сервера:
 при установке она собирается случайно (тема, название, тексты, вёрстка, цвета) и лежит в `/var/www/kit/index.html`,
 её же показывает Hysteria2. Можно положить туда свою страницу. Снаружи у сервера
-открыты только 443, 80 (для продления сертификата), SSH, порт Shadowsocks 8388 и UDP-порты. Настоящие IP клиентов
-доходят до панели, поэтому лимит устройств работает.
+открыты 443, 80 и 8443 (сайт-заглушка; 80 ещё и проверка сертификата), SSH, порт Shadowsocks 8388 и UDP-порты.
+На 80 заглушка отвечает переходом на HTTPS, на 8443 – тем же сайтом по TLS, без панели и подписки.
+Если 8443 уже занят другой программой, скрипт не трогает его и просто не включает там заглушку.
+На уже установленном сервере блоки заглушки добавляет `kit net decoy` (или пункт 15 в меню
+«Протоколы, порты и маскировка»); при обновлении до v1.8.0 они добавляются сами.
+Настоящие IP клиентов доходят до панели, поэтому лимит устройств работает.
 
 ## Что понадобится
 
@@ -54,7 +58,7 @@
 Подключитесь к серверу по SSH и выполните:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.7.0/scripts/3x-ui.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.8.0/scripts/3x-ui.sh)
 ```
 
 Если запускаете в терминале, скрипт спросит, под какой сайт маскировать сервер:
@@ -124,7 +128,7 @@ MTProto в режиме «всё на 443»: верный порт в ссылк
 и не занят ли порт 443 чужим сайтом (предложит отключить его автоматически):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.7.0/scripts/kit-cascade.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.8.0/scripts/kit-cascade.sh)
 ```
 
 Или вручную. На **зарубежном** сервере:
@@ -213,7 +217,7 @@ kit version           # версии kit, панели и ядра, включе
 Сервер ставили версией 1.0? В ней команды `kit update` ещё нет, поэтому один раз:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.7.0/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
+curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.8.0/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
 ```
 
 Дальше обновления будут приходить сами.

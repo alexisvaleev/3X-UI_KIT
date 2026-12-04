@@ -5,7 +5,7 @@ import json, os, re, subprocess, tempfile, unittest
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 src = open(os.path.join(root, "scripts", "kit.sh"), encoding="utf-8").read()
 funcs = "".join(re.search(r"^%s\(\) \{.*?^\}\n" % n, src, re.S | re.M).group(0)
-                for n in ("port_net", "inbound_listens", "inbounds_down", "xray_heal"))
+                for n in ("inbounds_list", "port_net", "inbound_listens", "inbounds_down", "xray_heal"))
 
 INBOUNDS = [
     {"remark": "REALITY", "protocol": "vless", "port": 10443, "enable": True},
@@ -19,6 +19,7 @@ STUBS = r'''
 set -Eeuo pipefail
 say() { echo "SAY: $*"; }; warn() { echo "WARN: $*"; }; sleep() { :; }
 ss() { local p=${1:3:1} port=${2##*:}; grep -qx "$p:$port" "$LISTEN" && echo LISTEN || true; }
+db_inbounds() { return 1; }
 api() { cat "$LIST"; }
 xray_restart_core() { echo RESTART; cp "$AFTER" "$LISTEN"; }
 '''
