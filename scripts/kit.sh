@@ -2,8 +2,10 @@
 # kit – управление сервером 3X-UI KIT: пользователи, обновление, резервная копия.
 # https://github.com/alexisvaleev/3X-UI_KIT
 #
-#   kit user add имя [--gb 50] [--days 30] [--devices 3]
-#   kit user list | link имя | limit имя [--gb N] [--days N] | off имя | on имя | del имя
+#   kit user add имя [--gb 50] [--days 30] [--devices 3] [--hwid 2]
+#   kit user list | link имя | limit имя [--gb N] [--days N] [--devices N] [--hwid N]
+#   kit user off имя | on имя | del имя
+#   --devices — лимит IP-адресов, --hwid — лимит устройств (HWID) в подписке
 #   kit update [--auto | --manual] | kit backup | kit check | kit fix | kit version
 
 # Запуск через sh (dash) ломается на непонятной ошибке синтаксиса – подскажем сразу.
@@ -12,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.2"
+KIT_VERSION="1.8.3"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -148,6 +150,9 @@ api() { # METHOD path [json]
   code=${out##*$'\n'}; out=${out%$'\n'*}
   if [[ $(jq -r '.success' <<<"$out" 2>/dev/null) != true ]]; then
     if [[ -z $out || $out != "{"* ]]; then
+      if [[ $code == 404 ]]; then
+        die "Панель ответила HTTP 404: маршрута $1 /$2 нет в этой сборке 3X-UI. Обновите панель (kit update) — лимит устройств (HWID) пишется через clients/update и в старых сборках отсутствует."
+      fi
       die "Панель не приняла запрос (HTTP ${code:-нет ответа}). Частая причина: токен API в $XUI_ENV устарел или не подходит к этой панели. Проверьте: kit → Проверка сервера → Быстрая проверка"
     fi
     die "Панель ответила ошибкой: $(jq -r '.msg // .' <<<"$out" 2>/dev/null | head -c 300)"
@@ -248,6 +253,14 @@ for iid, settings in db.execute("SELECT id, settings FROM inbounds"):
 traf = {}
 for r in db.execute("SELECT inbound_id, enable, email, up, down, expiry_time, total, last_online FROM client_traffics"):
     traf[r[2]] = r
+# 3X-UI 3.11 хранит клиентов и лимиты в таблице clients, а в inbounds.settings
+# остаётся устаревшая копия: limitHwid там вообще нет, limitIp может отставать.
+# Читаем актуальные значения из clients (на старых панелях таблицы нет).
+try:
+    limits = {r[0]: (r[1] or 0, r[2] or 0) for r in
+              db.execute("SELECT email, limit_ip, limit_hwid FROM clients")}
+except sqlite3.OperationalError:
+    limits = {}
 out = []
 for email in order:
     m = merged[email]
@@ -265,6 +278,9 @@ for email in order:
         m["expiryTime"] = m.get("expiryTime", 0) or 0
         m["enable"] = bool(m.get("enable", True))
     m["limitIp"] = m.get("limitIp", 0) or 0
+    m["limitHwid"] = m.get("limitHwid", 0) or 0
+    if email in limits:
+        m["limitIp"], m["limitHwid"] = limits[email]
     out.append(m)
 print(json.dumps(out, separators=(",", ":")))
 PY
@@ -368,7 +384,7 @@ show_link() { # имя subId
 }
 
 cmd_add() {
-  local name=${1:-} gb=0 days=0 devices=0
+  local name=${1:-} gb=0 days=0 devices=0 hwid=0
   valid_name "$name"; shift
   mapfile -t _args < <(eq_args "$@"); set -- ${_args[@]+"${_args[@]}"}
   while [[ $# -gt 0 ]]; do
@@ -376,11 +392,14 @@ cmd_add() {
       --gb) need_val "$@"; gb=$2; shift 2 ;;
       --days) need_val "$@"; days=$2; shift 2 ;;
       --devices) need_val "$@"; devices=$2; shift 2 ;;
+      --hwid) need_val "$@"; hwid=$2; shift 2 ;;
       *) die "Неизвестный параметр: $1" ;;
     esac
   done
-  [[ $devices =~ ^[0-9]{1,4}$ ]] || die "--devices: целое число"
+  [[ $devices =~ ^[0-9]{1,4}$ ]] || die "--devices: целое число (лимит IP)"
   devices=$((10#$devices))
+  [[ $hwid =~ ^[0-9]{1,4}$ ]] || die "--hwid: целое число (лимит устройств HWID)"
+  hwid=$((10#$hwid))
   [[ -z $(client "$name") ]] || die "Пользователь $name уже есть. Ссылка: kit → Пользователи → Показать ссылки"
   local ids sid body
   ids=$(non_awg_ids)
@@ -389,8 +408,8 @@ cmd_add() {
   gb=$((10#$gb)); days=$((10#$days))
   sid=$(rand_id)
   body=$(jq -nc --arg e "$name" --arg s "$sid" --argjson t "$(gb_bytes "$gb")" --argjson x "$(days_ms "$days")" \
-    --argjson ip "$devices" --argjson ids "$ids" '{client: {email: $e, subId: $s, totalGB: $t, expiryTime: $x,
-    limitIp: $ip, enable: true, flow: "xtls-rprx-vision", comment: "kit"}, inboundIds: $ids}')
+    --argjson ip "$devices" --argjson hw "$hwid" --argjson ids "$ids" '{client: {email: $e, subId: $s, totalGB: $t, expiryTime: $x,
+    limitIp: $ip, limitHwid: $hw, enable: true, flow: "xtls-rprx-vision", comment: "kit"}, inboundIds: $ids}')
   api POST clients/add "$body" >/dev/null
   awg_attach "$name" "$sid" "$(gb_bytes "$gb")" "$(days_ms "$days")" "$devices"
   say "Пользователь $name добавлен во все протоколы ($(inbounds_list | jq length))$( ((gb)) && echo ", лимит $gb ГБ")$( ((days)) && echo ", на $days дн")."
@@ -450,10 +469,10 @@ cmd_list() {
   clients | jq -r --argjson now "$now" '
     map(select(.subId != null)) | group_by(.subId | sub("-awg[0-9]*$"; "")) | map(sort_by(.email | length) as $g | $g[0] + {used: ([$g[] | (.traffic.up // 0) + (.traffic.down // 0)] | add),
       seen: ([$g[] | .traffic.lastOnline // 0] | max)}) | sort_by(.email)[]
-    | [.email, .used, (.totalGB // 0), (.expiryTime // 0), .enable, .seen] | @tsv' |
+    | [.email, .used, (.totalGB // 0), (.expiryTime // 0), .enable, .seen, (.limitHwid // 0)] | @tsv' |
   {
     printf "${B}%-18s %-22s %-14s %-10s %s${N}\n" "Пользователь" "Трафик" "До" "Статус" "Был в сети"
-    while IFS=$'\t' read -r email used total exp en last; do
+    while IFS=$'\t' read -r email used total exp en last hwid; do
       local tr till st seen
       tr="$(human "$used")"; ((total > 0)) && tr="$tr / $(human "$total")"
       if ((exp > 0)); then till=$(date -d "@$((exp / 1000))" +%d.%m.%Y); else till="бессрочно"; fi
@@ -461,6 +480,7 @@ cmd_list() {
       elif ((exp > 0 && exp < $(date +%s) * 1000)); then st="${Y}истёк${N}"
       elif ((total > 0 && used >= total)); then st="${Y}лимит${N}"
       else st="${G}активен${N}"; fi
+      (( ${hwid:-0} > 0 )) && st+=" · ${hwid} устр."
       if ((last > 0)); then seen=$(date -d "@$((last / 1000))" '+%d.%m %H:%M'); else seen="–"; fi
       printf "%-18s %-22s %-14s %-19s %s\n" "$email" "$tr" "$till" "$st" "$seen"
     done
@@ -473,13 +493,13 @@ update_user() { # имя jq-фильтр [аргументы jq...]
   shift 2
   for e in $(emails_of "$name"); do
     rec=$(client "$e")
-    body=$(jq -c "$@" "{email, subId, totalGB, expiryTime, limitIp, enable, comment} | $filter" <<<"$rec")
+    body=$(jq -c "$@" "{email, subId, totalGB, expiryTime, limitIp, limitHwid: (.limitHwid // 0), enable, comment} | $filter" <<<"$rec")
     api POST "clients/update/$e" "$body" >/dev/null
   done
 }
 
 cmd_limit() {
-  local name=${1:-} f="." gb="" days="" dev=""
+  local name=${1:-} f="." gb="" days="" dev="" hwid=0
   valid_name "$name"; shift
   [[ -n $(client "$name") ]] || die "Нет пользователя $name"
   mapfile -t _args < <(eq_args "$@"); set -- ${_args[@]+"${_args[@]}"}
@@ -487,11 +507,12 @@ cmd_limit() {
     case $1 in
       --gb) need_val "$@"; gb=$(gb_bytes "$2"); f+=" | .totalGB = \$gb"; shift 2 ;;
       --days) need_val "$@"; days=$(days_ms "$2"); f+=" | .expiryTime = \$days"; shift 2 ;;
-      --devices) need_val "$@"; [[ $2 =~ ^[0-9]{1,4}$ ]] || die "--devices: целое число"; dev=$((10#$2)); f+=" | .limitIp = \$dev"; shift 2 ;;
+      --devices) need_val "$@"; [[ $2 =~ ^[0-9]{1,4}$ ]] || die "--devices: целое число (лимит IP)"; dev=$((10#$2)); f+=" | .limitIp = \$dev"; shift 2 ;;
+      --hwid) need_val "$@"; [[ $2 =~ ^[0-9]{1,4}$ ]] || die "--hwid: целое число (лимит устройств)"; hwid=$((10#$2)); f+=" | .limitHwid = \$hwid"; shift 2 ;;
       *) die "Неизвестный параметр: $1" ;;
     esac
   done
-  update_user "$name" "$f" --argjson gb "${gb:-0}" --argjson days "${days:-0}" --argjson dev "${dev:-0}"
+  update_user "$name" "$f" --argjson gb "${gb:-0}" --argjson days "${days:-0}" --argjson dev "${dev:-0}" --argjson hwid "${hwid:-0}"
   cmd_enforce --quiet
   say "Лимиты $name обновлены (0 – без ограничений)."
 }
@@ -533,9 +554,9 @@ cmd_enforce() {
     fi
     rec=$(jq -c --arg e "$e" 'map(select(.email == $e))[0]' <<<"$list")
     if [[ $act == off ]]; then
-      body=$(jq -c '{email, subId, totalGB, expiryTime, limitIp, enable, comment} | .enable = false | .comment = "kit:limit"' <<<"$rec")
+      body=$(jq -c '{email, subId, totalGB, expiryTime, limitIp, limitHwid: (.limitHwid // 0), enable, comment} | .enable = false | .comment = "kit:limit"' <<<"$rec")
     else
-      body=$(jq -c '{email, subId, totalGB, expiryTime, limitIp, enable, comment} | .enable = true | .comment = "kit"' <<<"$rec")
+      body=$(jq -c '{email, subId, totalGB, expiryTime, limitIp, limitHwid: (.limitHwid // 0), enable, comment} | .enable = true | .comment = "kit"' <<<"$rec")
     fi
     api POST "clients/update/$e" "$body" >/dev/null
     if [[ $quiet == no || $act == off ]]; then
@@ -591,7 +612,7 @@ cmd_vision() { # имя|--all [off]
   fi
   for e in "${_emails[@]}"; do
     rec=$(client "$e")
-    body=$(jq -c --arg f "$flow" '{email, subId, totalGB, expiryTime, limitIp, enable, comment} + {flow: $f}' <<<"$rec")
+    body=$(jq -c --arg f "$flow" '{email, subId, totalGB, expiryTime, limitIp, limitHwid: (.limitHwid // 0), enable, comment} + {flow: $f}' <<<"$rec")
     api POST "clients/update/$e" "$body" >/dev/null
     n=$((n + 1))
   done
@@ -3603,12 +3624,14 @@ pick_user() {
 }
 
 u_add() {
-  local name gb days dev a=()
+  local name gb days dev hw a=()
   ask_tty "Имя пользователя: "; name=${REPLY//[[:space:]]/}
   ask_tty "Лимит трафика, ГБ (Enter – без лимита): "; gb=${REPLY//[[:space:]]/}
   ask_tty "Срок, дней (Enter – без срока): "; days=${REPLY//[[:space:]]/}
   ask_tty "Устройств (Enter – без ограничения): "; dev=${REPLY//[[:space:]]/}
+  ask_tty "Устройств по HWID (Enter – без ограничения): "; hw=${REPLY//[[:space:]]/}
   [[ -z $gb ]] || a+=(--gb "$gb"); [[ -z $days ]] || a+=(--days "$days"); [[ -z $dev ]] || a+=(--devices "$dev")
+  [[ -z $hw ]] || a+=(--hwid "$hw")
   cmd_add "$name" "${a[@]}"
 }
 u_link() {
@@ -3617,13 +3640,15 @@ u_link() {
   case ${REPLY:-1} in 2) cmd_link "$PICK" --amnezia ;; 3) cmd_link "$PICK" --telegram ;; *) cmd_link "$PICK" ;; esac
 }
 u_limit() {
-  local gb days dev a=()
+  local gb days dev hw a=()
   pick_user || return 0
   echo "Enter – не менять, 0 – без ограничения."
   ask_tty "Лимит трафика, ГБ: "; gb=${REPLY//[[:space:]]/}
   ask_tty "Срок, дней: "; days=${REPLY//[[:space:]]/}
-  ask_tty "Устройств: "; dev=${REPLY//[[:space:]]/}
+  ask_tty "Устройств (IP): "; dev=${REPLY//[[:space:]]/}
+  ask_tty "Устройств (HWID): "; hw=${REPLY//[[:space:]]/}
   [[ -z $gb ]] || a+=(--gb "$gb"); [[ -z $days ]] || a+=(--days "$days"); [[ -z $dev ]] || a+=(--devices "$dev")
+  [[ -z $hw ]] || a+=(--hwid "$hw")
   ((${#a[@]})) || { echo "Ничего не изменено."; return 0; }
   cmd_limit "$PICK" "${a[@]}"
 }
