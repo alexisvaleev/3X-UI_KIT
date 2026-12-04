@@ -53,6 +53,11 @@ SUB_ID = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
 # Страница подписки для браузера (React от 3X-UI) подгружает скрипты и стили из «<путь>/assets/…»: пропускаем только такие файлы.
 ASSET = re.compile(r"^assets/[A-Za-z0-9_.-]{1,128}\.(js|css|woff2?|svg|png|ico|map)$")
 # Заголовки Happ, которые 3X-UI отдаёт в подписке (маршрутизация, баннеры, настройки клиента).
+# Заголовки, по которым 3X-UI считает лимит устройств (HWID). Панель создаёт
+# запись в client_hwids и сравнивает её с limitHwid клиента; если заголовка
+# x-hwid нет, а лимит включён, подписка отвечает 404 и приложение не подключается.
+DEVICE_HEADERS = ("x-hwid", "x-device-os", "x-device-model", "x-ver-os",
+                  "x-device-locale", "x-app-version")
 HAPP_HEADERS = ("routing", "routing-enable", "announce", "providerid", "new-url", "fallback-url",
                 "hide-settings", "no-limit-enabled", "ping-type", "color-profile", "tun-mode", "tun-type",
                 "exclude-routes", "exclude-apns-enable", "per-app-proxy-mode", "per-app-proxy-list",
@@ -86,10 +91,12 @@ def log(msg):
     print(msg, flush=True)
 
 
-def upstream(sub_id, ua, host, accept, prefix=None):
+def upstream(sub_id, ua, host, accept, prefix=None, extra=None):
     """GET к подписке 3X-UI. Возвращает (код, заголовки, тело) или (None, {}, b"")."""
-    req = urllib.request.Request(CONF["upstream"].rstrip("/") + (prefix or PATH) + sub_id, headers={
-        "User-Agent": ua, "Host": host, "Accept": accept or "*/*"})
+    hdrs = {"User-Agent": ua, "Host": host, "Accept": accept or "*/*"}
+    if extra:
+        hdrs.update(extra)
+    req = urllib.request.Request(CONF["upstream"].rstrip("/") + (prefix or PATH) + sub_id, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
@@ -565,6 +572,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def device_headers(self):
+        """Заголовки устройства из подписки приложения, проверенные на мусор.
+
+        Без x-hwid панель с включённым лимитом устройств отвечает 404: запрос
+        выглядит как новое устройство без идентификатора. Значения короткие и
+        без переводов строки, иначе ломается сам HTTP-запрос к панели.
+        """
+        out = {}
+        for name in DEVICE_HEADERS:
+            value = self.headers.get(name)
+            if not value:
+                continue
+            value = value.strip()
+            if not value or len(value) > 128 or "\r" in value or "\n" in value:
+                continue
+            out[name] = value
+        return out
+
+    def client_ip(self):
+        """IP клиента из X-Real-IP / X-Forwarded-For, если nginx их передал."""
+        for name in ("X-Real-IP", "X-Forwarded-For"):
+            value = (self.headers.get(name) or "").split(",", 1)[0].strip()
+            if not value:
+                continue
+            try:
+                ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            return value
+        return None
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         prefix = next((x for x in (PATH, *EXTRA) if path.startswith(x)), None)
@@ -576,7 +614,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         ua = self.headers.get("User-Agent", "")
         host = CONF.get("link_host") or self.headers.get("Host", CONF.get("host", ""))
         accept = self.headers.get("Accept", "")
-        code, headers, body = upstream(sub_id, upstream_ua(ua), host, accept, prefix)
+        extra = self.device_headers()
+        ip = self.client_ip()
+        if ip:
+            extra["X-Real-IP"] = ip
+            extra["X-Forwarded-For"] = ip
+        code, headers, body = upstream(sub_id, upstream_ua(ua), host, accept, prefix, extra)
         if code is None:
             return self.send_html_error(502)
 
