@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.0"
+KIT_VERSION="1.8.1"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -107,9 +107,15 @@ if [[ $API_OK == no && -x /usr/local/x-ui/x-ui ]]; then
   # нельзя, но команда панели выпускает отдельный токен «cli-fallback», не трогая остальные: берём его и сохраняем в файл.
   new_token=$(/usr/local/x-ui/x-ui setting -getApiToken 2>/dev/null | sed -n 's/^apiToken: *//p' | tail -1 | tr -d '[:space:]' || true)
   if [[ $new_token =~ ^[A-Za-z0-9_-]{16,128}$ ]]; then
-    for scheme in https http; do
-      API="$scheme://127.0.0.1:$XUI_PANEL_PORT/$XUI_WEB_BASE_PATH/panel/api"
-      if curl -fsk -m 5 -o /dev/null -H @<(printf 'Authorization: Bearer %s\n' "$new_token") "$API/server/getNewUUID" 2>/dev/null; then API_OK=yes; break; fi
+    # Выпуск токена перезапускает панель. Ждём, пока она поднимется: иначе первый же запрос
+    # следующей команды попадает в окно перезапуска и падает с HTTP 000.
+    sleep 3
+    for i in $(seq 1 30); do
+      for scheme in https http; do
+        API="$scheme://127.0.0.1:$XUI_PANEL_PORT/$XUI_WEB_BASE_PATH/panel/api"
+        if curl -fsk -m 5 -o /dev/null -H @<(printf 'Authorization: Bearer %s\n' "$new_token") "$API/server/getNewUUID" 2>/dev/null; then API_OK=yes; break 2; fi
+      done
+      sleep 1
     done
     if [[ $API_OK == yes ]]; then
       XUI_API_TOKEN=$new_token
