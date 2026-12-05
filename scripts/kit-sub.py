@@ -335,8 +335,12 @@ def merge_awg(main_yaml, awg_yaml):
         return main_yaml
     names = {p.get("name") for p in main.get("proxies") or []}
     for p in extra:
-        # 3X-UI дописывает к имени запись-«двойника» («AmneziaWG-3.1-sasha-awg») – убираем хвост.
-        p["name"] = re.sub(r"-[^-\s]+-awg\d*$", "", p["name"]) or p["name"]
+        # 3X-UI склеивает имя из remark, почты «двойника» и шаблона трафика:
+        # «AmneziaWG-3.1-sasha-awg|📊1.00GB|⏳0D». Оставляем только remark — иначе
+        # в приложении видно служебный хвост с чужой почтой и остатком трафика.
+        name = p["name"].split("|", 1)[0].strip()
+        name = re.sub(r"-[^-\s]+-awg\d*$", "", name) or name
+        p["name"] = name or p["name"]
         base, n = p["name"], 2
         while p["name"] in names:
             p["name"] = f"{base} {n}"

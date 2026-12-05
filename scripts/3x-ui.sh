@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.12.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-02).
 XUI_INSTALL_SHA256="74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
-KIT_VERSION="1.8.5"
+KIT_VERSION="1.8.6"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
