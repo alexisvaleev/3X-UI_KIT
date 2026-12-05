@@ -1056,7 +1056,7 @@ routes_timer_on() {
 
 routes_sync() { # [--quiet]
   local quiet=no rows name port dflt bodyf tmpf bak bad=0
-  local -A seen=()
+  local -A nameport2=()
   [[ ${1:-} == --quiet ]] && quiet=yes
   [[ -f $ROUTES_CONF ]] || { [[ $quiet == yes ]] && return 0; die "Нет $ROUTES_CONF: сервер не в режиме «всё на 443»."; }
   routes_timer_on
@@ -1064,10 +1064,10 @@ routes_sync() { # [--quiet]
   [[ -n $rows ]] || { [[ $quiet == yes ]] && return 0; say "Подключений за nginx нет — карту менять нечего."; return 0; }
   while IFS=$'\t' read -r name port; do
     [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || continue
-    if [[ -n ${seen[$name]:-} && ${seen[$name]} != "$port" ]]; then
-      die "Имя $name указано у двух подключений (порты ${seen[$name]} и $port): nginx отправит оба в один — оставьте имя только у одного."
+    if [[ -n ${nameport2[$name]:-} && ${nameport2[$name]} != "$port" ]]; then
+      die "Имя $name указано у двух подключений (порты ${nameport2[$name]} и $port): nginx отправит оба в один — оставьте имя только у одного."
     fi
-    seen[$name]=$port
+    nameport2[$name]=$port
   done <<<"$rows"
   dflt=$(awk '/^[[:space:]]*default[[:space:]]+127\.0\.0\.1:[0-9]+;/ {sub(/^[[:space:]]+/, ""); print; exit}' "$ROUTES_CONF")
   [[ -n $dflt ]] || die "В карте nginx нет строки default — не трогаю конфиг."
