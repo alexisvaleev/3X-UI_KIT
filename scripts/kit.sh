@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.4"
+KIT_VERSION="1.8.5"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -1031,15 +1031,80 @@ check_xray() {
 
 # Подключения за nginx (слушают localhost): карта имён nginx должна совпадать с сайтами в подключениях
 # (serverNames у REALITY и XHTTP, fakeTlsDomain у MTProto), а 443/tcp – кто-то слушать.
-route_rows() { # «имя<TAB>порт» подключений за nginx
+route_rows() { # «имя<TAB>порт» подключений за nginx — все имена, не только первое
   inbounds_list 2>/dev/null | jq -r '.[] | select(.listen == "127.0.0.1")
-    | (.streamSettings | if type == "string" then fromjson else . end) as $st | (.settings | if type == "string" then fromjson else . end) as $se
-    | (if .remark == "REALITY" or .remark == "XHTTP" then $st.realitySettings.serverNames[0] elif .protocol == "mtproto" then $se.fakeTlsDomain else null end) as $n
-    | select($n != null) | [$n, .port] | @tsv' 2>/dev/null
+    | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $st
+    | (.settings | if type == "string" then (try fromjson catch {}) else . end) as $se
+    | (if (.remark == "REALITY" or .remark == "XHTTP") then (($st.realitySettings.serverNames // [])[] | select(. != null and . != ""))
+       elif .protocol == "mtproto" then ($se.fakeTlsDomain // empty)
+       else empty end) as $n
+    | [$n, .port] | @tsv' 2>/dev/null
+}
+
+# Панель правит serverNames сама, а карта nginx собирается установщиком — после правки в панели
+# nginx продолжал слать новые имена на заглушку, и клиент не подключался. Пересобираем карту
+# из состояния подключений: kit net routes sync (и таймер раз в 2 минуты, см. routes_timer_on).
+ROUTES_CONF=/etc/nginx/kit-stream.conf
+routes_timer_on() {
+  local f=/etc/cron.d/kit-routes-sync
+  [[ ${SINGLE:-no} == yes && -f $ROUTES_CONF ]] || return 0
+  printf '%s\n' \
+    '# 3X-UI KIT: карта имён nginx по подключениям панели — правки SNI в панели подхватываются сами.' \
+    '*/2 * * * * root /usr/local/bin/kit net routes sync --quiet' >"$f"
+  chmod 644 "$f"
+}
+
+routes_sync() { # [--quiet]
+  local quiet=no rows name port dflt bodyf tmpf bak bad=0
+  local -A seen=()
+  [[ ${1:-} == --quiet ]] && quiet=yes
+  [[ -f $ROUTES_CONF ]] || { [[ $quiet == yes ]] && return 0; die "Нет $ROUTES_CONF: сервер не в режиме «всё на 443»."; }
+  routes_timer_on
+  rows=$(route_rows)
+  [[ -n $rows ]] || { [[ $quiet == yes ]] && return 0; say "Подключений за nginx нет — карту менять нечего."; return 0; }
+  while IFS=$'\t' read -r name port; do
+    [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || continue
+    if [[ -n ${seen[$name]:-} && ${seen[$name]} != "$port" ]]; then
+      die "Имя $name указано у двух подключений (порты ${seen[$name]} и $port): nginx отправит оба в один — оставьте имя только у одного."
+    fi
+    seen[$name]=$port
+  done <<<"$rows"
+  dflt=$(awk '/^[[:space:]]*default[[:space:]]+127\.0\.0\.1:[0-9]+;/ {sub(/^[[:space:]]+/, ""); print; exit}' "$ROUTES_CONF")
+  [[ -n $dflt ]] || die "В карте nginx нет строки default — не трогаю конфиг."
+  bodyf=$(mktemp); tmpf=$(mktemp); bak=$(mktemp)
+  while IFS=$'\t' read -r name port; do
+    [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || continue
+    printf '        %s 127.0.0.1:%s;\n' "$name" "$port"
+  done <<<"$rows" | sort -u >"$bodyf"
+  printf '        %s\n' "$dflt" >>"$bodyf"
+  awk -v body="$bodyf" '
+    /^[[:space:]]*map \$ssl_preread_server_name \$kit_upstream \{/ { print; while ((getline l < body) > 0) print l; close(body); inmap = 1; next }
+    inmap && /^[[:space:]]*\}/ { print; inmap = 0; next }
+    inmap { next }
+    { print }' "$ROUTES_CONF" >"$tmpf"
+  if cmp -s "$tmpf" "$ROUTES_CONF"; then
+    rm -f "$bodyf" "$tmpf" "$bak"
+    [[ $quiet == yes ]] || say "Карта nginx уже совпадает с подключениями."
+    return 0
+  fi
+  cp -p "$ROUTES_CONF" "$bak"
+  cat "$tmpf" >"$ROUTES_CONF"
+  if nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx
+    local total
+    total=$(sort -u "$bodyf" | grep -c '127\.0\.0\.1:')
+    rm -f "$bodyf" "$tmpf" "$bak"
+    [[ $quiet == yes ]] || say "Карта nginx пересобрана по подключениям ($total имён), nginx перезагружен."
+  else
+    cat "$bak" >"$ROUTES_CONF"
+    systemctl reload nginx >/dev/null 2>&1 || true
+    die "nginx не принял новую карту (nginx -t) — вернул прежнюю, ничего не сломано."
+  fi
 }
 
 check_routes() {
   local conf=/etc/nginx/kit-stream.conf rows name port bad=0 seen=" " q
+  local -A nameport=()
   rows=$(route_rows) || return 0
   [[ -n $rows ]] || return 0 # режим с отдельными портами
   if [[ ! -f $conf ]]; then
@@ -1047,6 +1112,12 @@ check_routes() {
   fi
   while IFS=$'\t' read -r name port; do
     [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || continue
+    # Имя может стоять только у одного подключения: nginx отправит всех в один порт.
+    if [[ -n ${nameport[$name]:-} && ${nameport[$name]} != "$port" ]]; then
+      bad=1; c_bad route "имя $name указано у двух подключений (порты ${nameport[$name]} и $port): подключение будет работать через раз"
+    else
+      nameport[$name]=$port
+    fi
     # Два подключения с одним именем в карте идут одной строкой (первого из них).
     if [[ $seen == *" $name "* ]]; then q=""; else q="127.0.0.1:$port;"; fi
     seen+="$name "
@@ -1082,7 +1153,7 @@ check_services() {
   elif [[ -f $KIT_MANUAL ]]; then c_info "автообновление выключено вами (включить: kit → Автообновление)"
   else c_bad timer "автообновление не включено"; fi
   local novis
-  novis=$(inbounds_list 2>/dev/null | jq -r '[.[] | select(.remark == "REALITY") | (.settings | if type == "string" then fromjson else . end).clients[]? | select((.flow // "") == "")] | length' 2>/dev/null || echo 0)
+  novis=$(inbounds_list 2>/dev/null | jq -r '[.[] | select(.remark == "REALITY") | (.settings | if type == "string" then (try fromjson catch {}) else . end).clients[]? | select((.flow // "") == "")] | length' 2>/dev/null || echo 0)
   if [[ ${novis:-0} =~ ^[0-9]+$ ]] && ((novis > 0)); then c_info "у $novis польз. в REALITY не включён xtls-rprx-vision (включить: kit → Протоколы, порты и маскировка → Поток vision у REALITY)"; fi
   if limit_timer_enabled; then c_ok "проверка общего лимита трафика включена"
   else c_bad limit "проверка общего лимита трафика не включена (лимит у AmneziaWG считался бы отдельно)"; fi
@@ -1208,7 +1279,7 @@ check_masking() {
     else
       c_bad "" "$name: сайт маскировки $sni не отвечает по TLS 1.3 и HTTP/2 – смените его в панели 3X-UI"
     fi
-  done < <(jq -r '.[] | select(.protocol == "vless") | (.streamSettings | if type == "string" then fromjson else . end) as $s
+  done < <(jq -r '.[] | select(.protocol == "vless") | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
     | select($s.security == "reality") | [.remark, ($s.realitySettings.serverNames[0] // ""), ($s.realitySettings.target // "")] | @tsv' <<<"$list" 2>/dev/null || true)
   c_info "Проверка идёт с самого сервера: доступность из вашей сети она не покажет."
 }
@@ -1272,7 +1343,7 @@ run_checks() {
 # Отпечаток сертификата Hysteria2 из самого подключения: в ссылке его может не быть (сертификат Let's Encrypt или свой).
 deep_hy_pin() {
   local f
-  f=$(inbounds_list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then fromjson else . end).tlsSettings.certificates[0].certificateFile // empty' 2>/dev/null || true)
+  f=$(inbounds_list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end).tlsSettings.certificates[0].certificateFile // empty' 2>/dev/null || true)
   [[ -r $f ]] && openssl x509 -in "$f" -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
   return 0
 }
@@ -1507,6 +1578,7 @@ fix_plan() {
 }
 
 cmd_fix() {
+  routes_timer_on
   local dry=no c pass plan
   case ${1:-} in --dry-run) dry=yes ;; "") ;; *) die "kit fix [--dry-run]" ;; esac
   echo "${B}kit fix${N} – безопасные исправления (службы, права, автообновление, сертификат, время)"
@@ -1808,8 +1880,8 @@ nearby_sites() {
 
 # Подключения, у которых есть сайт маскировки: id, вид (reality, mtproto, self – свой домен), название, сайт.
 sni_targets() {
-  inbounds_list | jq -r '.[] | (.streamSettings | if type == "string" then fromjson else . end) as $s
-    | (.settings | if type == "string" then fromjson else . end) as $c
+  inbounds_list | jq -r '.[] | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
+    | (.settings | if type == "string" then (try fromjson catch {}) else . end) as $c
     | if .protocol == "vless" and $s.security == "reality" then
         [.id, (if (($s.realitySettings.target // "") | startswith("127.0.0.1:")) then "self" else "reality" end), .remark, ($s.realitySettings.serverNames[0] // "")]
       elif .protocol == "mtproto" then [.id, "mtproto", .remark, ($c.fakeTlsDomain // "")]
@@ -1818,8 +1890,8 @@ sni_targets() {
 
 sni_body() { # id вид новый-сайт [льготные имена, JSON-массив] → тело для inbounds/update
   inbounds_list | jq -c --argjson id "$1" --arg k "$2" --arg n "$3" --argjson g "${4:-[]}" '.[] | select(.id == $id)
-    | (.streamSettings | if type == "string" then fromjson else . end) as $s
-    | (.settings | if type == "string" then fromjson else . end) as $c
+    | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
+    | (.settings | if type == "string" then (try fromjson catch {}) else . end) as $c
     | (if $k == "reality" then ($s | .realitySettings.serverNames = ([$n] + ($g - [$n])) | .realitySettings.target = ($n + ":443")) else $s end) as $s2
     | (if $k == "mtproto" then ($c | .fakeTlsDomain = $n) else $c end) as $c2
     | {id, remark, enable, listen, port, protocol, expiryTime, total, settings: ($c2 | tojson), streamSettings: ($s2 | tojson),
@@ -1927,13 +1999,13 @@ grace_cleanup() { # [all]
   grace_unpatch() { # вернуть имена в подключения, уже изменённые до сбоя
     local j
     for ((j = 0; j < $1; j++)); do
-      inbound_patch "${pids[$j]}" '.streamSettings |= ((if type == "string" then fromjson else . end) | .realitySettings.serverNames |= (. + ($d - .)))' --argjson d "${pnames[$j]}" \
+      inbound_patch "${pids[$j]}" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end) | .realitySettings.serverNames |= (. + ($d - .)))' --argjson d "${pnames[$j]}" \
         || warn "Не удалось вернуть прежнее имя в подключение ${pids[$j]}."
     done
   }
   local i
   for ((i = 0; i < ${#pids[@]}; i++)); do
-    if ! inbound_patch "${pids[$i]}" '.streamSettings |= ((if type == "string" then fromjson else . end) | .realitySettings.serverNames |= (.[0:1] + (.[1:] - $d)))' --argjson d "${pnames[$i]}"; then
+    if ! inbound_patch "${pids[$i]}" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end) | .realitySettings.serverNames |= (.[0:1] + (.[1:] - $d)))' --argjson d "${pnames[$i]}"; then
       grace_unpatch "$i"; warn "Панель не приняла правку – прежние имена сайта пока остаются."; return 1
     fi
   done
@@ -2177,12 +2249,12 @@ mt_row() { jq -c '[.[] | select(.protocol == "mtproto")][0] // empty' <<<"$1"; }
 mt_hex() { printf %s "$1" | od -An -v -tx1 | tr -d ' \n'; }
 mt_stale() { # строка MTProto → «email<TAB>секрет» клиентов, у которых в секрете другой сайт
   local dom want email sec
-  dom=$(jq -r '(.settings | if type == "string" then fromjson else . end).fakeTlsDomain // empty' <<<"$1")
+  dom=$(jq -r '(.settings | if type == "string" then (try fromjson catch {}) else . end).fakeTlsDomain // empty' <<<"$1")
   [[ $dom =~ $SNI_RE ]] || return 0
   want=$(mt_hex "$dom")
   while IFS=$'\t' read -r email sec; do
     [[ $email =~ ^[A-Za-z0-9_.@-]{1,64}$ && $email =~ [^.] && $sec =~ ^ee[0-9a-f]{32}([0-9a-f]{2})+$ && ${sec:34} != "$want" ]] && printf '%s\t%s\n' "$email" "$sec"
-  done < <(jq -r '(.settings | if type == "string" then fromjson else . end).clients[]? | [.email // "", .secret // ""] | @tsv' <<<"$1")
+  done < <(jq -r '(.settings | if type == "string" then (try fromjson catch {}) else . end).clients[]? | [.email // "", .secret // ""] | @tsv' <<<"$1")
   return 0
 }
 mt_host_ok() { # группы hosts подключения (JSON) → 0, если ссылка ведёт на адрес сервера и порт 443
@@ -2195,7 +2267,7 @@ mt_rekey() {
   local row email sec rec n=0 dom
   [[ ${SINGLE:-no} == yes ]] || return 0
   row=$(mt_row "$(inbounds_list)"); [[ -n $row && $(jq -r '.listen' <<<"$row") == 127.0.0.1 ]] || return 0
-  dom=$(jq -r '(.settings | if type == "string" then fromjson else . end).fakeTlsDomain' <<<"$row")
+  dom=$(jq -r '(.settings | if type == "string" then (try fromjson catch {}) else . end).fakeTlsDomain' <<<"$row")
   while IFS=$'\t' read -r email sec; do
     [[ -n $email ]] || continue
     rec=$(client "$email"); [[ -n $rec ]] || continue
@@ -2344,7 +2416,7 @@ check_mtproto() {
       3) c_bad "" "MTProto (сайт $dom): порт $port не ответил на рукопожатие" ;;
       *) c_warn "MTProto (сайт $dom): рукопожатие проверить не удалось" ;;
     esac
-  done < <(jq -r '[(.settings | if type == "string" then fromjson else . end).clients[]? | select(.enable != false) | (.secret // "")
+  done < <(jq -r '[(.settings | if type == "string" then (try fromjson catch {}) else . end).clients[]? | select(.enable != false) | (.secret // "")
     | select(test("^ee[0-9a-f]{34,}$")) | {d: .[34:], s: .}] | unique_by(.d) | .[] | [.d, .s] | @tsv' <<<"$row")
 }
 
@@ -2450,7 +2522,7 @@ reality_add() { # [порт]
   sid=$(openssl rand -hex 8)
   settings=$(jq -nc '{clients: [], decryption: "none", fallbacks: []}')
   # Сайт маскировки (или свой домен) – как у основного REALITY, ключи и shortId – свои.
-  stream=$(jq -c --argjson k "$keys" --arg sid "$sid" '(.streamSettings | if type == "string" then fromjson else . end)
+  stream=$(jq -c --argjson k "$keys" --arg sid "$sid" '(.streamSettings | if type == "string" then (try fromjson catch {}) else . end)
     | .externalProxy = [] | .tcpSettings.acceptProxyProtocol = false
     | .realitySettings.privateKey = $k.privateKey | .realitySettings.shortIds = [$sid]
     | .realitySettings.settings.publicKey = $k.publicKey | del(.sockopt)' <<<"$base")
@@ -2533,7 +2605,7 @@ PY
 
 # ---------- Hysteria2: ответ сайтом на чужой HTTP/3-запрос (masquerade) ----------
 
-hy_masq_state() { inbounds_list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then fromjson else . end).hysteriaSettings.masquerade.type // empty' 2>/dev/null || true; }
+hy_masq_state() { inbounds_list 2>/dev/null | jq -r '[.[] | select(.protocol == "hysteria")][0] | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end).hysteriaSettings.masquerade.type // empty' 2>/dev/null || true; }
 
 hy_masq() { # on|off
   local act=${1:-} id page
@@ -2545,11 +2617,11 @@ hy_masq() { # on|off
     page=$(cat /var/www/kit/index.html 2>/dev/null && printf x || true); page=${page%x}
     # Страницы нет только у старых установок с отдельными портами – тогда простая страница без названия.
     [[ -n $page ]] || page='<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Welcome</title></head><body style="font-family:sans-serif;text-align:center;margin-top:20vh"><h1>Welcome</h1><p>This site is being updated. Please check back soon.</p></body></html>'
-    inbound_patch "$id" '.streamSettings |= ((if type == "string" then fromjson else . end) | .hysteriaSettings.masquerade = {type: "string", content: $c, statusCode: 200, headers: {"content-type": "text/html; charset=utf-8"}})' --arg c "$page" \
+    inbound_patch "$id" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end) | .hysteriaSettings.masquerade = {type: "string", content: $c, statusCode: 200, headers: {"content-type": "text/html; charset=utf-8"}})' --arg c "$page" \
       || die "Панель не приняла изменение. Ничего не изменилось."
     say "Hysteria2 теперь отвечает на посторонний HTTP/3-запрос страницей сайта."
   else
-    inbound_patch "$id" '.streamSettings |= ((if type == "string" then fromjson else . end) | del(.hysteriaSettings.masquerade))' || die "Панель не приняла изменение."
+    inbound_patch "$id" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end) | del(.hysteriaSettings.masquerade))' || die "Панель не приняла изменение."
     say "Маскировка Hysteria2 выключена."
   fi
 }
@@ -2954,7 +3026,7 @@ net_panel() { # [domain|ip]
   panel_xver() { # 0|1 – у всех REALITY, чей сайт – блок домена (в том числе REALITY-2)
     local r
     for r in "${rids[@]}"; do
-      inbound_patch "$r" '.streamSettings |= ((if type == "string" then fromjson else . end) | .realitySettings.xver = $x)' --argjson x "$1" || return 1
+      inbound_patch "$r" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end) | .realitySettings.xver = $x)' --argjson x "$1" || return 1
     done
   }
   # Передача настоящего IP клиента сайту домена (PROXY protocol) нужна, чтобы панель видела, кто заходит.
@@ -3042,7 +3114,7 @@ net_show() {
       [[ -z $sni ]] || note="сайт: $sni"
       [[ -n $fp && -z $fpl ]] && fpl=$fp
       printf '  %s %s %s %s\n' "$(padr "$name" 20)" "$(padr "$mark" 12)" "$(padr "$([[ $en == true ]] && echo вкл || echo выкл)" 8)" "$note"
-    done < <(jq -r '.[] | (.streamSettings | if type == "string" then fromjson else . end) as $s
+    done < <(jq -r '.[] | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
       | [.remark, .port, .protocol, .listen, .enable, ($s.realitySettings.serverNames[0] // ""),
          ($s.realitySettings.settings.fingerprint // $s.tlsSettings.settings.fingerprint // "")] | map(tostring) | join("|")' <<<"$list")
   }
@@ -3097,14 +3169,14 @@ net_fp() { # отпечаток
   [[ -n $f ]] || die "kit net fp отпечаток (chrome, firefox, safari, edge, ios, android, qq, 360, random, randomized)"
   f=${f,,}
   [[ $f =~ ^(chrome|firefox|safari|edge|ios|android|qq|360|random|randomized)$ ]] || die "Неизвестный отпечаток «$f». Доступны: chrome, firefox, safari, edge, ios, android, qq, 360, random, randomized."
-  old=$(inbounds_list | jq -r '[.[] | (.streamSettings | if type == "string" then fromjson else . end) | (.realitySettings.settings.fingerprint // .tlsSettings.settings.fingerprint // empty)][0] // "?"')
+  old=$(inbounds_list | jq -r '[.[] | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) | (.realitySettings.settings.fingerprint // .tlsSettings.settings.fingerprint // empty)][0] // "?"')
   while read -r id; do
-    inbound_patch "$id" '.streamSettings |= ((if type == "string" then fromjson else . end)
+    inbound_patch "$id" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end)
       | (if .realitySettings.settings then .realitySettings.settings.fingerprint = $f else . end)
       | (if .tlsSettings.settings then .tlsSettings.settings.fingerprint = $f else . end)
       | (if .externalProxy then .externalProxy |= map(if has("fingerprint") then .fingerprint = $f else . end) else . end))' --arg f "$f" \
       && n=$((n + 1))
-  done < <(inbounds_list | jq -r '.[] | select((.streamSettings | if type == "string" then fromjson else . end) | (.security == "reality" or .security == "tls")) | .id')
+  done < <(inbounds_list | jq -r '.[] | select((.streamSettings | if type == "string" then (try fromjson catch {}) else . end) | (.security == "reality" or .security == "tls")) | .id')
   say "Отпечаток $old → ${B}$f${N}, обновлено подключений: $n."
   echo "Подписка обновится сама; вручную сохранённые ссылки замените (kit → Пользователи → Показать ссылки)."
   [[ ${KIT_IN_MENU:-} == 1 ]] || echo "Вернуть прежний: kit → Протоколы, порты и маскировка → Сменить отпечаток клиента."
@@ -3573,8 +3645,9 @@ cmd_net() {
     direct) net_direct "$@" ;;
     keys) net_keys "$@" ;;
     decoy) decoy_sync ;;
+    routes) case ${1:-} in sync) routes_sync "${2:-}" ;; *) die "kit net routes sync" ;; esac ;;
     vision) case ${1:-} in on) cmd_vision --all ;; off) cmd_vision --all off ;; *) die "kit net vision on|off" ;; esac ;;
-    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off | decoy]" ;;
+    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off | decoy | routes sync]" ;;
   esac
 }
 
@@ -4040,7 +4113,7 @@ case "$cmd_key" in
   "__xver "*) # служебная: xver у всех REALITY со своим доменом (возврат после неудачного --restore)
     [[ ${2:-} =~ ^[01]$ ]] || exit 1
     while read -r _id; do
-      inbound_patch "$_id" '.streamSettings |= ((if type == "string" then fromjson else . end) | .realitySettings.xver = $x)' --argjson x "$2" || true
+      inbound_patch "$_id" '.streamSettings |= ((if type == "string" then (try fromjson catch {}) else . end) | .realitySettings.xver = $x)' --argjson x "$2" || true
     done < <(sni_targets | awk -F'\t' '$2 == "self" {print $1}') ;;
   "__links "*) links_block "${2:-}" "${3:-}" ;;
   "__subextra "*) # служебная: её зовёт kit update уже новой версией, поэтому заодно догоняем таймер лимита (старый kit его не ставит)

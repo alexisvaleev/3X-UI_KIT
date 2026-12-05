@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.12.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-02).
 XUI_INSTALL_SHA256="74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
-KIT_VERSION="1.8.4"
+KIT_VERSION="1.8.5"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -578,7 +578,7 @@ main() {
     warn "Панель 3X-UI удалена, но остались файлы прошлой установки – убираю их."
     systemctl disable --now kit-sub kit-update.timer >/dev/null 2>&1 || true
     rm -rf /etc/systemd/system/kit-sub.service /etc/systemd/system/kit-update.service /etc/systemd/system/kit-update.timer /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /usr/local/bin/kit \
-      /etc/cron.d/kit-nginx-reload /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert "$RESULT"
+      /etc/cron.d/kit-nginx-reload /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert /etc/cron.d/kit-routes-sync "$RESULT"
     systemctl daemon-reload
     # Наш nginx держит 443 – без этого проверка порта ниже не пустит REALITY.
     if [[ -f /etc/nginx/kit-stream.conf ]]; then
@@ -926,8 +926,8 @@ main() {
   if [[ $SINGLE == yes ]]; then
     local sites
     sites=$(api GET inbounds/list | jq -r '.[] | select(.listen == "127.0.0.1")
-      | if .remark == "XHTTP" then (.streamSettings | if type == "string" then fromjson else . end).realitySettings.serverNames[0]
-        elif .protocol == "mtproto" then (.settings | if type == "string" then fromjson else . end).fakeTlsDomain else empty end // empty')
+      | if .remark == "XHTTP" then (.streamSettings | if type == "string" then (try fromjson catch {}) else . end).realitySettings.serverNames[0]
+        elif .protocol == "mtproto" then (.settings | if type == "string" then (try fromjson catch {}) else . end).fakeTlsDomain else empty end // empty')
     if grep -qE "$SNI_BRAND_RE" <<<"$sites"; then
       later "XHTTP или MTProto используют известный сайт из общего списка (достаточно соседей по подсети не нашлось). Заменить: kit → Протоколы, порты и маскировка → Сменить сайт маскировки"
     fi
@@ -1698,10 +1698,10 @@ setup_nginx() {
   list=$(api GET inbounds/list)
   # Свой домен: REALITY отдаёт чужим гостям сайт с этого же сервера (nginx на внутреннем порту).
   steal_domain=$(jq -r --arg t "127.0.0.1:${INNER[selfweb]}" '.[] | select(.remark == "REALITY" and .listen == "127.0.0.1")
-    | (.streamSettings | if type == "string" then fromjson else . end).realitySettings | select(.target == $t) | .serverNames[0]' <<<"$list")
-  reality_sni=$(jq -r '.[] | select(.remark == "REALITY" and .listen == "127.0.0.1") | (.streamSettings | if type == "string" then fromjson else . end).realitySettings.serverNames[0]' <<<"$list")
-  xhttp_sni=$(jq -r '.[] | select(.remark == "XHTTP" and .listen == "127.0.0.1") | (.streamSettings | if type == "string" then fromjson else . end).realitySettings.serverNames[0]' <<<"$list")
-  mt_sni=$(jq -r '.[] | select(.protocol == "mtproto" and .listen == "127.0.0.1") | (.settings | if type == "string" then fromjson else . end).fakeTlsDomain' <<<"$list")
+    | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end).realitySettings | select(.target == $t) | .serverNames[0]' <<<"$list")
+  reality_sni=$(jq -r '.[] | select(.remark == "REALITY" and .listen == "127.0.0.1") | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end).realitySettings.serverNames[0]' <<<"$list")
+  xhttp_sni=$(jq -r '.[] | select(.remark == "XHTTP" and .listen == "127.0.0.1") | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end).realitySettings.serverNames[0]' <<<"$list")
+  mt_sni=$(jq -r '.[] | select(.protocol == "mtproto" and .listen == "127.0.0.1") | (.settings | if type == "string" then (try fromjson catch {}) else . end).fakeTlsDomain' <<<"$list")
   # Домен и сертификат проверяем до записи конфигов: nginx не должен остаться с маршрутом в никуда.
   if [[ -n $steal_domain ]]; then
     [[ $steal_domain =~ ^[A-Za-z0-9.-]+$ ]] || die "В подключении REALITY странное имя домена – не трогаю nginx."
@@ -1737,7 +1737,7 @@ setup_nginx() {
         client_max_body_size 0;
     }"
     fi
-  done < <(jq -r '.[] | select(.listen == "127.0.0.1") | (.streamSettings | if type == "string" then fromjson else . end) as $st
+  done < <(jq -r '.[] | select(.listen == "127.0.0.1") | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $st
     | if $st.network == "ws" then ["ws", $st.wsSettings.path, .port]
       elif $st.network == "grpc" then ["grpc", $st.grpcSettings.serviceName, .port]
       else empty end | @tsv' <<<"$list")
@@ -2417,7 +2417,7 @@ PY
 
   local n_in n_cl
   n_in=$(api GET inbounds/list | jq length)
-  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then fromjson else . end).clients // [] | .[].email] | unique | length')
+  n_cl=$(api GET inbounds/list | jq '[.[] | (.settings | if type == "string" then (try fromjson catch {}) else . end).clients // [] | .[].email] | unique | length')
   local core_ok=yes
   xray_alive || core_ok=no
   kit_banner
