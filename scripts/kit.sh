@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.6"
+KIT_VERSION="1.8.7"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -1130,6 +1130,31 @@ check_routes() {
     bad=1; c_bad route "конфиг nginx не проходит проверку (nginx -t): сейчас работает прежний, но после перезагрузки nginx не поднимется"
   fi
   if ! inbound_listens 443 tcp; then bad=1; c_bad svc:nginx "порт 443/tcp никто не слушает: подключения за nginx недоступны"; fi
+  # Симптом «подключился к REALITY — отвалились панель и подписка, Hysteria жива»:
+  # кончаются TCP-соединения при живом UDP. Показываем это до того, как сервер ляжет.
+  local tcp_total tw est
+  tcp_total=$(ss -tan 2>/dev/null | awk 'NR>1' | wc -l)
+  tw=$(ss -tan 2>/dev/null | awk 'NR>1 && $1 == "TIME-WAIT"' | wc -l)
+  est=$(ss -tan 2>/dev/null | awk 'NR>1 && $1 == "ESTAB"' | wc -l)
+  if ((tcp_total > 4000)); then
+    bad=1; c_bad "" "TCP-соединений $tcp_total (TIME-WAIT $tw, ESTAB $est): похоже на флуд или зацикленную цель маскировки, подробности: kit diag"
+  elif ((tcp_total > 1500)); then
+    c_warn "TCP-соединений $tcp_total (TIME-WAIT $tw, ESTAB $est): близко к пределу, снимите срез: kit diag"
+  fi
+  if [[ -r /proc/sys/net/netfilter/nf_conntrack_count ]]; then
+    local cc cm
+    cc=$(cat /proc/sys/net/netfilter/nf_conntrack_count); cm=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
+    if ((cm > 0 && cc * 100 / cm > 85)); then
+      bad=1; c_bad "" "conntrack заполнен на $((cc * 100 / cm))% ($cc из $cm): новые соединения начнут отбрасываться, kit diag"
+    fi
+  fi
+  local mem_mb
+  mem_mb=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)
+  if ((mem_mb < 1500)); then
+    local ib
+    ib=$(inbounds_list 2>/dev/null | jq 'length' 2>/dev/null || echo 0)
+    ((ib > 6)) && c_warn "RAM ${mem_mb} МБ при $ib подключениях: при нагрузке возможен OOM, поднимите память или отключите лишние протоколы"
+  fi
   ((bad)) || c_ok "карта nginx совпадает с сайтами подключений"
 }
 
@@ -1263,6 +1288,102 @@ check_subscription() {
     if [[ $code == 200 ]] && sub_body_ok "$body" "Happ/1.0"; then c_ok "подписка отвечает и через nginx (443)"; else c_bad svc:nginx "подписка через nginx: HTTP ${code:-нет ответа} или ответ без ссылок (ищите причину выше)"; fi
     rm -f "$body"
   fi
+}
+
+# ---------- kit diag: срез состояния сервера одним файлом ----------
+# Нужен, когда «всё сломалось»: в момент проблемы видно, кончились ли TCP-соединения,
+# не переполнен ли conntrack, что пишет ядро Xray и живы ли панель и подписка.
+# Ничего не меняет, только читает.
+cmd_diag() { # [--out файл]
+  local out="" url i
+  while (($#)); do
+    case $1 in
+      --out) [[ -n ${2-} ]] || die "--out: нужен путь"; out=$2; shift 2 ;;
+      *) die "kit diag [--out файл]" ;;
+    esac
+  done
+  out=${out:-/root/kit-diag-$(date +%Y%m%d-%H%M%S).txt}
+  {
+    echo "===== 3X-UI KIT: диагностика ====="
+    echo "снято: $(date -Is 2>/dev/null || date)"
+    echo "kit: $KIT_VERSION"
+    echo
+    echo "----- система -----"
+    uptime
+    free -m
+    echo "файловые дескрипторы (занято/лимит): $(awk '{print $1"/"$3}' /proc/sys/fs/file-nr 2>/dev/null)"
+    echo "лимит открытых файлов у shell: $(ulimit -n)"
+    df -h / | tail -1
+    echo
+    echo "----- память: топ-8 процессов -----"
+    ps -eo rss,pmem,comm --sort=-rss 2>/dev/null | head -9 | awk 'NR==1{print; next} {printf "%.0f МБ\t%s\t%s\n", $1/1024, $2, $3}'
+    echo
+    echo "----- TCP: сводка (ss -s) -----"
+    ss -s 2>/dev/null
+    echo
+    echo "----- TCP по состояниям -----"
+    ss -tan 2>/dev/null | awk 'NR>1 {print $1}' | sort | uniq -c | sort -rn | head -12
+    echo
+    echo "----- TCP: топ удалённых адресов -----"
+    ss -tan 2>/dev/null | awk 'NR>1 {split($5,a,":"); gsub(/\[|\]/,"",a[1]); if (a[1] != "" && a[1] != "0.0.0.0" && a[1] != "*") print a[1]}' | sort | uniq -c | sort -rn | head -10
+    echo
+    echo "----- conntrack -----"
+    if [[ -r /proc/sys/net/netfilter/nf_conntrack_count ]]; then
+      echo "занято: $(cat /proc/sys/net/netfilter/nf_conntrack_count) из $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"
+    else
+      echo "модуль nf_conntrack не загружен или счётчик недоступен"
+    fi
+    echo
+    echo "----- сокеты в TIME-WAIT / SYN-RECV (признак флуда) -----"
+    ss -tan 2>/dev/null | awk '$1 ~ /TIME-WAIT|SYN-RECV|SYN-SENT|CLOSE-WAIT/ {print $1}' | sort | uniq -c
+    echo
+    echo "----- службы -----"
+    for i in x-ui nginx kit-sub; do printf '%-8s %s\n' "$i" "$(systemctl is-active "$i" 2>/dev/null || echo нет)"; done
+    echo
+    echo "----- ядро Xray: последние ошибки -----"
+    journalctl -u x-ui --since "-20min" --no-pager 2>/dev/null | grep -iE "error|panic|failed|refused|too many" | tail -20 || echo "ошибок не видно"
+    echo
+    echo "----- nginx: последние ошибки -----"
+    journalctl -u nginx --since "-20min" --no-pager 2>/dev/null | grep -iE "error|crit|too many|worker" | tail -12 || echo "ошибок не видно"
+    echo
+    echo "----- kit-sub: последние строки -----"
+    journalctl -u kit-sub --since "-20min" --no-pager 2>/dev/null | tail -12 || echo "нет записей"
+    echo
+    echo "----- подписка: ответ по приложениям -----"
+    cfg=/etc/kit-sub/config.json
+    if [[ -f $cfg ]]; then
+      port=$(jq -r '.port' "$cfg" 2>/dev/null); path=$(jq -r '.path' "$cfg" 2>/dev/null)
+      scheme=http; [[ -n $(jq -r '.cert // empty' "$cfg" 2>/dev/null) ]] && scheme=https
+      echo "kit-sub: $scheme://127.0.0.1:${port}${path} | upstream: $(jq -r '.upstream // "—"' "$cfg" 2>/dev/null)"
+      sid=$(clients 2>/dev/null | jq -r '[.[] | .subId // empty | select(. != "")][0] // empty' 2>/dev/null)
+      if [[ -z $sid ]]; then echo "пользователей нет — проверять нечего"; else
+        body=$(mktemp)
+        for i in "Happ/1.0" "HiddifyNext/2.0" "v2rayN/7.0" "clash-verge/v2"; do
+          : >"$body"
+          code=$(curl -sgk -m 10 -A "$i" -o "$body" -w '%{http_code}' "$scheme://127.0.0.1:$port$path$sid" 2>/dev/null || true)
+          size=$(wc -c <"$body" | tr -d ' ')
+          printf '%-18s HTTP %s, %s байт\n' "$i" "${code:-—}" "${size:-0}"
+        done
+        rm -f "$body"
+      fi
+    else
+      echo "kit-sub не установлен"
+    fi
+    echo
+    echo "----- панель -----"
+    local pcode
+    pcode=$(curl -skL -o /dev/null -m 8 -w '%{http_code}' "https://127.0.0.1:${XUI_PANEL_PORT:-0}/${XUI_WEB_BASE_PATH:-}" 2>/dev/null)
+    case $pcode in 2*|3*) pcode="$pcode — панель отвечает";; "") pcode="нет ответа";; *) pcode="$pcode — смотрите журнал x-ui";; esac
+    echo "локальный ответ панели: ${pcode:-нет ответа}"
+    echo
+    echo "----- карта nginx и подключения -----"
+    echo "строк в карте: $(grep -c '127\.0\.0\.1:' /etc/nginx/kit-stream.conf 2>/dev/null || echo нет)"
+    inbounds_list 2>/dev/null | jq -r '.[] | "\(.remark)\t\(.protocol)\t\(.port)\tenable=\(.enable)"' 2>/dev/null | head -15
+    echo
+    echo "===== конец ====="
+  } >"$out" 2>&1
+  say "Срез записан: $out"
+  printf '%s\n' "$out"
 }
 
 check_masking() {
@@ -4079,6 +4200,7 @@ ${B}3X-UI KIT $KIT_VERSION${N} – команды (то же самое есть
   kit net decoy              сайт-заглушка на 80 и 8443 (если порты свободны)
   kit cascade …              каскад через зарубежный сервер: export, on, off, status
   kit check [--deep|--fix]   проверка сервера
+  kit diag                   срез состояния для разбора сбоев (сокеты, память, логи)
   kit update [--panel]       обновление (--auto и --manual – автообновление)
   kit backup                 копия сервера
   kit uninstall              полное удаление (спросит подтверждение; --dry-run – только показать)
@@ -4129,6 +4251,7 @@ case "$cmd_key" in
   "update "*) shift; cmd_update "$@" ;;
   "backup "*) cmd_backup ;;
   "uninstall"*) shift; cmd_uninstall "$@" ;;
+  "diag "*) shift; cmd_diag "$@" ;;
   "check "*) shift; cmd_check "$@" ;;
   "fix "*) shift; cmd_fix "$@" ;;
   "version "*|"--version "*|"-v "*) cmd_version ;;
