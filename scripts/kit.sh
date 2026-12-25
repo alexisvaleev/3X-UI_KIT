@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.7"
+KIT_VERSION="1.8.8"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -25,13 +25,16 @@ KIT_LATEST=/etc/kit/latest-version
 
 # Проверенные версии: kit panel update ставит именно их, kit check предупреждает о других.
 # Суммы архива панели и x-ui.sh сверяет tools/release.sh с официальными (перед каждым выпуском).
-XUI_PIN="v3.12.0"
-XRAY_PIN="v26.11.9"
+XUI_PIN="v3.13.0"
+XRAY_PIN="v26.12.22"
+# С этих версий Xray не принимает вложенный vnext, а панель хранит outbounds плоско.
+XUI_FLAT_FROM="v3.13.0"
+XRAY_FLAT_FROM="v26.12.22"
 declare -A XUI_TARBALL_SHA256=(
-  [amd64]=1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2
-  [arm64]=0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3
+  [amd64]=7aa3b6126dc28e72605965e239cdb18fff87d065f555ac634694713b74ce3086
+  [arm64]=0ac5479484ec6256319cf88ffa5e640d941ee243075a4725e465fd17d805d701
 )
-XUI_SH_SHA256=dab9bd27efcf6d00092da2ea8bf9d56f17aab08745e1264c41da2df60523b0d0
+XUI_SH_SHA256=51863155fa9577ddca24d4b7375248153e4c3547dc20e97c4e3eb8e8751428b7
 
 if [[ -t 1 ]]; then
   G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'
@@ -662,6 +665,13 @@ xray_version() {
 }
 remote_version() { curl -fsS -m "${1:-5}" "$KIT_RAW/VERSION" 2>/dev/null | tr -d '[:space:]'; }
 newer() { [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]; }  # $1 новее $2?
+panel_flat_outbounds() { # 3X-UI 3.13+ или Xray 26.12.22+: outbounds только в плоской форме
+  local pv xv
+  pv=$(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1 || true)
+  if [[ -n $pv ]] && ! newer "$XUI_FLAT_FROM" "v${pv#v}"; then return 0; fi
+  xv=$(xray_version 2>/dev/null || true)
+  [[ -n $xv ]] && ! newer "$XRAY_FLAT_FROM" "$xv"
+}
 auto_enabled() { systemctl is-enabled -q kit-update.timer 2>/dev/null; }
 
 # Раз в сутки узнаём последнюю версию (не дольше 3 секунд) и подсказываем обновиться.
@@ -1494,12 +1504,13 @@ st = {"network": net, "security": "reality", "realitySettings": {
     "shortId": q.get("sid", ""), "spiderX": unquote(q.get("spx", "/"))}}
 if net == "xhttp":
     st["xhttpSettings"] = {"path": unquote(q.get("path", "/")), "mode": q.get("mode", "auto")}
-user = {"id": u.username, "encryption": "none"}
+# Xray 26.12.22 не принимает vnext, а 26.11.9 понимает плоскую форму – шлём её всегда.
+settings = {"address": u.hostname, "port": int(u.port or 443), "id": u.username, "encryption": "none"}
 if q.get("flow"):
-    user["flow"] = q["flow"]
+    settings["flow"] = q["flow"]
 print(json.dumps({"log": {"loglevel": "none"},
     "inbounds": [{"listen": "127.0.0.1", "port": int(sys.argv[2]), "protocol": "socks", "settings": {"udp": False}}],
-    "outbounds": [{"protocol": "vless", "settings": {"vnext": [{"address": u.hostname, "port": u.port, "users": [user]}]}, "streamSettings": st}]}))
+    "outbounds": [{"protocol": "vless", "settings": settings, "streamSettings": st}]}))
 PY
 }
 
@@ -1756,11 +1767,12 @@ panel_healthy() { # ждём ответа панели до 60 секунд
   return 1
 }
 
-# Обновление панели до проверенной версии. Делает только безопасную часть официального обновления:
-# проверенный архив, замена файлов панели, миграция базы. Не трогает ядро Xray, сертификаты и настройки
-# (официальный update.sh при отсутствии сертификата сам выпускает его и включает TLS, меняет ядро и ставит fail2ban).
+# Обновление панели и ядра до проверенных версий. Делает только безопасную часть официального обновления:
+# проверенные архив панели, x-ui.sh и ядро Xray, миграция базы. Сертификаты и настройки не трогает
+# (официальный update.sh при отсутствии сертификата сам выпускает его и включает TLS и ставит fail2ban).
+# С 3X-UI 3.13 панель хранит outbounds в формате Xray 26.12.22, поэтому ставим панель и ядро вместе.
 panel_update() {
-  local force=no a arch cur target=${XUI_PIN#v} tmp ts bak got want os_id keep_core
+  local force=no a arch cur target=${XUI_PIN#v} tmp ts bak got want os_id keep_core core_ok=no
   for a in "$@"; do
     case $a in
       --force) force=yes ;;
@@ -1772,13 +1784,18 @@ panel_update() {
   [[ -n $cur ]] || die "Не удалось узнать версию панели."
   cur=${cur#v}
   if [[ $cur == "$target" && $force == no ]]; then
+    if [[ $(xray_version || true) != "$XRAY_PIN" ]]; then
+      say "Панель уже $target, ставлю проверенное ядро Xray ${XRAY_PIN#v}"
+      pin_core || die "Не удалось установить ядро Xray ${XRAY_PIN#v}."
+      return 0
+    fi
     say "Панель уже $target: это проверенная версия."
     return 0
   fi
   if newer "v$cur" "$XUI_PIN" && [[ $force == no ]]; then
     die "У вас панель $cur новее проверенной $target. Откат не поддерживается; если что-то не работает, пришлите вывод kit → Проверка сервера → Быстрая проверка."
   fi
-  say "Обновляю панель 3X-UI $cur → $target (настройки, пользователи и ядро Xray сохраняются)"
+  say "Обновляю панель 3X-UI $cur → $target и ядро Xray до ${XRAY_PIN#v} (настройки и пользователи сохраняются)"
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064 # путь подставляем сразу
   trap "rm -rf -- '$tmp'" EXIT
@@ -1841,23 +1858,31 @@ PY
   systemctl enable x-ui >/dev/null 2>&1 || true
   systemctl start x-ui
 
-  # 4. Проверка и откат при провале.
-  if panel_healthy && [[ $(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1) == "$target" ]] && { [[ $pre != ok ]] || { sleep 5; deep_probe; }; }; then
+  # 4. Ядро Xray ставим до проверки подключений: 3X-UI 3.13 хранит outbounds в формате Xray 26.12.22.
+  if panel_healthy && [[ $(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1) == "$target" ]]; then
+    if [[ $(xray_version || true) == "$XRAY_PIN" ]]; then
+      core_ok=yes
+    else
+      say "Ставлю проверенное ядро Xray ${XRAY_PIN#v} (нужно панели $target)"
+      pin_core && core_ok=yes || true
+    fi
+  fi
+  if [[ $core_ok == yes ]] && { [[ $pre != ok ]] || { sleep 5; deep_probe; }; }; then
     systemctl is-active -q x-ui || true
-    say "Панель обновлена до $target, ядро Xray ${XRAY_PIN#v} осталось."
+    say "Панель обновлена до $target, ядро Xray ${XRAY_PIN#v} установлено."
     [[ $pre == ok ]] && say "Подключения клиентом после обновления работают (REALITY, XHTTP, Hysteria2)."
     echo "Копию прежней панели можно удалить, когда убедитесь, что всё работает: rm -rf $bak"
     echo "Проверить сервер: ${B}kit → Проверка сервера → Быстрая проверка${N}"
     return 0
   fi
-  warn "Панель после обновления не отвечает или подключения клиентом не работают – возвращаю прежнюю."
+  warn "Панель или ядро после обновления не отвечают либо подключения клиентом не работают – возвращаю прежние."
   systemctl stop x-ui || true
   rm -rf /usr/local/x-ui && cp -a "$bak/usr-local-x-ui" /usr/local/x-ui
   cp -a "$bak/etc-x-ui/." /etc/x-ui/
   [[ -f $bak/x-ui.service ]] && cp -a "$bak/x-ui.service" /etc/systemd/system/x-ui.service
   [[ -f $bak/x-ui.sh ]] && install -m 755 "$bak/x-ui.sh" /usr/bin/x-ui
   systemctl daemon-reload; systemctl start x-ui || true
-  die "Обновление не удалось, прежняя панель восстановлена ($cur). Копия: $bak. Лог: journalctl -u x-ui -n 50"
+  die "Обновление не удалось, прежние панель и ядро восстановлены ($cur). Копия: $bak. Лог: journalctl -u x-ui -n 50"
 }
 
 cmd_backup() {
@@ -3322,8 +3347,8 @@ xray_tpl_put() { # шаблон-json тестовый-url
 }
 
 # Ссылка vless:// → outbound Xray с тегом cascade. Только REALITY: каскад без него заметен для DPI.
-cascade_outbound() { # ссылка → json (печатает); не 0 – ссылка не подошла
-  python3 - "$1" <<'PY'
+cascade_outbound() { # ссылка [flat] → json (печатает); не 0 – ссылка не подошла
+  python3 - "$1" "${2:-no}" <<'PY'
 import json, sys
 from urllib.parse import urlparse, parse_qs, unquote
 u = urlparse(sys.argv[1]); q = {k: v[0] for k, v in parse_qs(u.query).items()}
@@ -3335,12 +3360,16 @@ st = {"network": net, "security": "reality", "realitySettings": {
     "shortId": q.get("sid", ""), "spiderX": unquote(q.get("spx", "/"))}}
 if net == "xhttp":
     st["xhttpSettings"] = {"path": unquote(q.get("path", "/")), "mode": q.get("mode", "auto")}
-user = {"id": u.username, "encryption": "none"}
-if q.get("flow"):
-    user["flow"] = q["flow"]
-print(json.dumps({"tag": "cascade", "protocol": "vless",
-    "settings": {"vnext": [{"address": u.hostname, "port": int(u.port or 443), "users": [user]}]},
-    "streamSettings": st}))
+if len(sys.argv) > 2 and sys.argv[2] == "yes":
+    settings = {"address": u.hostname, "port": int(u.port or 443), "id": u.username, "encryption": "none"}
+    if q.get("flow"):
+        settings["flow"] = q["flow"]
+else:
+    user = {"id": u.username, "encryption": "none"}
+    if q.get("flow"):
+        user["flow"] = q["flow"]
+    settings = {"vnext": [{"address": u.hostname, "port": int(u.port or 443), "users": [user]}]}
+print(json.dumps({"tag": "cascade", "protocol": "vless", "settings": settings, "streamSettings": st}))
 PY
 }
 
@@ -3390,15 +3419,20 @@ cascade_fallback_sync() {
   link=$(python3 - "$ob" <<'PY'
 import json, sys
 ob = json.loads(sys.argv[1])
-v = ob["settings"]["vnext"][0]; u = v["users"][0]
+st = ob.get("settings", {})
+if isinstance(st.get("vnext"), list) and st["vnext"]:
+    v = st["vnext"][0]; u = v.get("users", [{}])[0]
+    addr = v.get("address"); port = v.get("port"); uid = u.get("id"); flow = u.get("flow")
+else:
+    addr = st.get("address"); port = st.get("port"); uid = st.get("id"); flow = st.get("flow")
 rs = ob["streamSettings"]["realitySettings"]; net = ob["streamSettings"].get("network", "tcp")
 q = f"type={net}&security=reality&pbk={rs.get('publicKey','')}&sid={rs.get('shortId','')}&sni={rs.get('serverName','')}&fp={rs.get('fingerprint','chrome')}"
-if u.get("flow"):
-    q += f"&flow={u['flow']}"
+if flow:
+    q += f"&flow={flow}"
 if net == "xhttp":
     x = ob["streamSettings"].get("xhttpSettings", {})
     q += f"&path={x.get('path','/')}&mode={x.get('mode','auto')}"
-print(f"vless://{u['id']}@{v['address']}:{v['port']}?{q}#cascade")
+print(f"vless://{uid}@{addr}:{port}?{q}#cascade")
 PY
 )
   [[ -n $link ]] || return 0
@@ -3410,7 +3444,7 @@ PY
   chmod 640 /etc/kit/cascade-fallback
 }
 
-cascade_state() { xray_tpl_get | jq -c '.xraySetting.outbounds[] | select(.tag == "cascade") | {address: .settings.vnext[0].address, port: .settings.vnext[0].port}' 2>/dev/null | head -1; }
+cascade_state() { xray_tpl_get | jq -c '.xraySetting.outbounds[] | select(.tag == "cascade") | {address: (.settings.address // .settings.vnext[0].address), port: (.settings.port // .settings.vnext[0].port)}' 2>/dev/null | head -1; }
 
 # Свои домены в раздельной маршрутизации: хранятся в /etc/kit/direct-domains (по одному на строку, # — комментарий).
 # Подхватываются штатным cascade_ru_rule при любом cascade on/off, поэтому переживают перенастройку каскада.
@@ -3565,9 +3599,10 @@ cascade_apply() { # patched-template backup-template
 }
 
 cascade_on() {
-  local ob tpl patched st host port
-  ob=$(cascade_outbound "$1") || die "Ссылка не похожа на VLESS+REALITY. На зарубежном сервере выполните: kit cascade export"
-  host=$(jq -r '.settings.vnext[0].address' <<<"$ob"); port=$(jq -r '.settings.vnext[0].port' <<<"$ob")
+  local ob tpl patched st host port flat=no
+  panel_flat_outbounds && flat=yes
+  ob=$(cascade_outbound "$1" "$flat") || die "Ссылка не похожа на VLESS+REALITY. На зарубежном сервере выполните: kit cascade export"
+  host=$(jq -r '.settings.address // .settings.vnext[0].address' <<<"$ob"); port=$(jq -r '.settings.port // .settings.vnext[0].port' <<<"$ob")
   timeout 8 bash -c "</dev/tcp/$host/$port" 2>/dev/null \
     || die "Зарубежный сервер $host:$port недоступен с этого сервера – каскад не включён. Проверьте адрес, порт и что там включён VLESS+REALITY."
   tpl=$(xray_tpl_get | jq -c '.xraySetting')

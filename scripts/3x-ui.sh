@@ -36,21 +36,21 @@ wait_apt_idle() {
   return 0
 }
 
-XUI_VERSION="v3.12.0"
-# SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-02).
-XUI_INSTALL_SHA256="74e7a67841e0390ca98bbcb91c1a931c2824eea0c8c4314214cdf8fafb787ec1"
-KIT_VERSION="1.8.7"
+XUI_VERSION="v3.13.0"
+# SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-25).
+XUI_INSTALL_SHA256="e49438bffd86e2dce46ea61cb612e622fb9e109cdcfc46661b20f76d9eff4238"
+KIT_VERSION="1.8.8"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
 # а суммы архивов ниже не дают зеркалу подменить бинарник.
-XRAY_CORE="v26.11.9"
+XRAY_CORE="v26.12.22"
 # SHA256 архивов этой версии ядра (из официальных файлов .dgst релиза Xray-core). Запасной путь
 # через зеркало ставит архив, только если сумма совпала: зеркалу верить не нужно.
 # При смене XRAY_CORE обновите суммы: tools/release.sh сверяет их с официальными.
 declare -A XRAY_ZIP_SHA256=(
-  [64]=b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
-  [arm64-v8a]=64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be
+  [64]=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
+  [arm64-v8a]=8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6
 )
 XRAY_MIRRORS=("https://github.com" "https://ghfast.top/https://github.com")
 XUI_REPO="MHSanaei/3x-ui"
