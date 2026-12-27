@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.8"
+KIT_VERSION="1.8.9"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -1254,7 +1254,7 @@ check_exposure() {
   fi
   for f in /etc/x-ui/install-result.env /etc/kit/kit.env /etc/kit-sub/config.json /root/3x-ui.txt /root/cert/*/privkey.pem; do
     [[ -f $f ]] || continue
-    m=$(stat -c %a "$f")
+    m=$(stat -L -c %a "$f")
     [[ $m == 600 ]] || { c_bad perms "права на $f: $m (нужно 600)"; bad=1; }
   done
   ((bad)) || c_ok "файлы с паролями и ключами доступны только root"
