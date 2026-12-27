@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.13.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-25).
 XUI_INSTALL_SHA256="e49438bffd86e2dce46ea61cb612e622fb9e109cdcfc46661b20f76d9eff4238"
-KIT_VERSION="1.8.9"
+KIT_VERSION="1.9.0"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -576,8 +576,8 @@ main() {
   # Панель удалили через меню x-ui, а наши файлы остались – убираем их и ставим заново.
   if [[ -f $RESULT ]]; then
     warn "Панель 3X-UI удалена, но остались файлы прошлой установки – убираю их."
-    systemctl disable --now kit-sub kit-update.timer >/dev/null 2>&1 || true
-    rm -rf /etc/systemd/system/kit-sub.service /etc/systemd/system/kit-update.service /etc/systemd/system/kit-update.timer /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /usr/local/bin/kit \
+    systemctl disable --now kit-sub kit-update.timer kit-mask.timer >/dev/null 2>&1 || true
+    rm -rf /etc/systemd/system/kit-sub.service /etc/systemd/system/kit-update.service /etc/systemd/system/kit-update.timer /etc/systemd/system/kit-mask.service /etc/systemd/system/kit-mask.timer /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /usr/local/bin/kit \
       /etc/cron.d/kit-nginx-reload /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert /etc/cron.d/kit-routes-sync "$RESULT"
     systemctl daemon-reload
     # Наш nginx держит 443 – без этого проверка порта ниже не пустит REALITY.
@@ -948,6 +948,7 @@ main() {
   /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
   # Общий лимит трафика: у пользователя несколько записей (AmneziaWG считается отдельно), раз в 5 минут их трафик складывается.
   /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  /usr/local/bin/kit __mask-timer on >/dev/null 2>&1 || later "Автопроверка маскировки не включилась – включите позже: kit fix"
   /usr/local/bin/kit net dns on >/dev/null 2>&1 || later "DNS в подписке не настроился – включите позже: kit net dns on"
 
   # --- файрвол ---
@@ -2402,6 +2403,7 @@ PY
     brand_xui_menu
     /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
     /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
+  /usr/local/bin/kit __mask-timer on >/dev/null 2>&1 || later "Автопроверка маскировки не включилась – включите позже: kit fix"
   fi
 
   # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.

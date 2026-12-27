@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.8.9"
+KIT_VERSION="1.9.0"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -599,6 +599,39 @@ UNIT
   systemctl enable --now kit-limit.timer >/dev/null 2>&1
 }
 limit_timer_enabled() { systemctl is-enabled -q kit-limit.timer 2>/dev/null; }
+
+# Проверка сайтов маскировки раз в 6 часов: мёртвый сайт автоматически заменяется
+# живым соседом по подсети (или запасным из списка). kit check остаётся только чтением.
+mask_timer_on() {
+  cat >/etc/systemd/system/kit-mask.service <<'UNIT'
+[Unit]
+Description=3X-UI KIT: проверка и автосмена мёртвых сайтов маскировки
+After=network-online.target x-ui.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kit net site auto
+StandardOutput=append:/var/log/kit-mask.log
+StandardError=append:/var/log/kit-mask.log
+TimeoutStartSec=900
+UNIT
+  cat >/etc/systemd/system/kit-mask.timer <<'UNIT'
+[Unit]
+Description=3X-UI KIT: проверка маскировки раз в 6 часов
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now kit-mask.timer >/dev/null 2>&1
+}
+mask_timer_enabled() { systemctl is-enabled -q kit-mask.timer 2>/dev/null; }
 
 # xtls-rprx-vision для REALITY. Панель сама ставит flow только там, где он допустим (REALITY по TCP), на XHTTP, WS и др. его нет.
 # Клиент без Vision не подключится к серверу, где у пользователя Vision включён, поэтому у существующих пользователей
@@ -1412,6 +1445,12 @@ check_masking() {
     fi
   done < <(jq -r '.[] | select(.protocol == "vless") | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
     | select($s.security == "reality") | [.remark, ($s.realitySettings.serverNames[0] // ""), ($s.realitySettings.target // "")] | @tsv' <<<"$list" 2>/dev/null || true)
+  if mask_timer_enabled; then
+    c_info "автопроверка маскировки включена (раз в 6 часов, журнал /var/log/kit-mask.log)"
+  else
+    c_warn "автопроверка маскировки выключена: kit net site auto или kit fix"
+    CHECK_FIX+=(masktimer)
+  fi
   c_info "Проверка идёт с самого сервера: доступность из вашей сети она не покажет."
 }
 
@@ -1639,6 +1678,7 @@ fix_action() { # код
       systemctl restart x-ui; sleep 4 ;;
     timer) say "Включаю автообновление"; auto_on ;;
     limit) say "Включаю проверку общего лимита трафика"; limit_timer_on ;;
+    masktimer) say "Включаю автопроверку маскировки"; mask_timer_on ;;
     core) say "Возвращаю проверенное ядро Xray ${XRAY_PIN#v}"; pin_core || true ;;
     perms)
       say "Возвращаю права 600 на файлы с паролями и ключами"
@@ -1711,6 +1751,7 @@ fix_plan() {
 
 cmd_fix() {
   routes_timer_on
+  mask_timer_enabled || mask_timer_on >/dev/null 2>&1 || true
   local dry=no c pass plan
   case ${1:-} in --dry-run) dry=yes ;; "") ;; *) die "kit fix [--dry-run]" ;; esac
   echo "${B}kit fix${N} – безопасные исправления (службы, права, автообновление, сертификат, время)"
@@ -2191,13 +2232,50 @@ sni_show() {
   echo "Сменить сайт (подберётся сам или укажите свой): ${B}kit → Протоколы, порты и маскировка → Сменить сайт маскировки${N}"
 }
 
-sni_rotate() { # [--nearby] [--dry-run] [сайт]
-  local nearby=no dry=no site="" a
+sni_auto() { # [--dry-run]
+  local dry=no a id kind remark sni dead=0 total=0
+  while (($#)); do
+    case $1 in
+      --dry-run) dry=yes ;;
+      -*) die "Неизвестный параметр $1. Команда: kit net site auto [--dry-run]" ;;
+      *) die "Команда: kit net site auto [--dry-run]" ;;
+    esac
+    shift
+  done
+  while IFS=$'\t' read -r id kind remark sni; do
+    [[ -n $sni && $kind != self ]] || continue
+    total=$((total + 1))
+    if sni_alive "$sni"; then
+      printf '✅ %s: %s отвечает\n' "$remark" "$sni"
+    else
+      printf '❌ %s: %s не отвечает\n' "$remark" "$sni"
+      dead=$((dead + 1))
+    fi
+  done < <(sni_targets)
+  if ((total == 0)); then
+    say "Нет сайтов маскировки для проверки."
+    return 0
+  fi
+  if ((dead == 0)); then
+    say "Все сайты маскировки отвечают ($total)."
+    return 0
+  fi
+  say "Не отвечают сайтов: $dead. Подбираю замену и меняю только мёртвые."
+  if [[ $dry == yes ]]; then
+    sni_rotate --dead --nearby --dry-run
+  else
+    sni_rotate --dead --nearby
+  fi
+}
+
+sni_rotate() { # [--nearby] [--dead] [--dry-run] [сайт]
+  local nearby=no dead=no dry=no site="" a
   while (($#)); do
     case $1 in
       --nearby) nearby=yes ;;
+      --dead) dead=yes ;;
       --dry-run) dry=yes ;;
-      -*) die "Неизвестный параметр $1. Команда: kit sni rotate [--nearby] [--dry-run] [сайт]" ;;
+      -*) die "Неизвестный параметр $1. Команда: kit sni rotate [--nearby] [--dead] [--dry-run] [сайт]" ;;
       *) site=${1,,}; [[ $site =~ $SNI_RE ]] || die "Нужно имя сайта, например dl.google.com (без https://)." ;;
     esac
     shift
@@ -2223,6 +2301,20 @@ sni_rotate() { # [--nearby] [--dry-run] [сайт]
     while read -r sni; do
       [[ $sni =~ $SNI_RE ]] && owner[$sni]=${owner[$sni]:-"другое подключение (карта nginx)"}
     done < <(awk '$2 ~ /^127\.0\.0\.1:[0-9]+;$/ && $1 != "default" {print $1}' /etc/nginx/kit-stream.conf)
+  fi
+  if [[ $dead == yes ]]; then
+    local -a d_ids=() d_kinds=() d_remarks=() d_olds=()
+    local di
+    for di in "${!ids[@]}"; do
+      [[ ${kinds[$di]} == self ]] && continue
+      sni_alive "${olds[$di]}" && continue
+      d_ids+=("${ids[$di]}"); d_kinds+=("${kinds[$di]}"); d_remarks+=("${remarks[$di]}"); d_olds+=("${olds[$di]}")
+    done
+    ids=("${d_ids[@]}"); kinds=("${d_kinds[@]}"); remarks=("${d_remarks[@]}"); olds=("${d_olds[@]}")
+    if ((${#ids[@]} == 0)); then
+      say "Все сайты маскировки отвечают — менять нечего."
+      return 0
+    fi
   fi
   sni_taken() { # имя индекс-подключения → 0, если имя занято (своё льготное имя подключения – свободно)
     local a
@@ -3790,6 +3882,11 @@ cmd_net() {
         [[ -f $SNI_GRACE ]] || { say "Прежних имён сайта нет – убирать нечего."; return 0; }
         grace_cleanup all; return $?
       fi
+      if [[ ${1:-} == auto ]]; then
+        shift
+        sni_auto "$@"
+        return $?
+      fi
       [[ $# -gt 0 ]] || set -- --nearby; sni_rotate "$@" ;;
     port) port_set "$@" ;;
     off | on) net_toggle "${sub,,}" "$@" ;;
@@ -3803,7 +3900,7 @@ cmd_net() {
     decoy) decoy_sync ;;
     routes) case ${1:-} in sync) routes_sync "${2:-}" ;; *) die "kit net routes sync" ;; esac ;;
     vision) case ${1:-} in on) cmd_vision --all ;; off) cmd_vision --all off ;; *) die "kit net vision on|off" ;; esac ;;
-    *) die "kit net [site [cleanup] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off | decoy | routes sync]" ;;
+    *) die "kit net [site [cleanup | auto] | port имя порт | off имя | on имя | fp отпечаток | masq on|off | dns on|off | panel domain|ip | split on|off|check|apply | vision on|off | direct [add|del] домен | keys on|off | decoy | routes sync]" ;;
   esac
 }
 
@@ -4009,8 +4106,8 @@ menu_net() {
   local c
   while :; do
     echo
-    box "Протоколы, порты и маскировка" "1. Показать протоколы и порты" "2. Сменить сайт маскировки" "3. Сменить порт протокола" "4. Выключить или включить протокол" "5. Сменить отпечаток клиента" "6. Второй REALITY на высоком порту" "7. Панель и подписка: по IP или по домену" "8. Раздельная маршрутизация" "9. DNS в подписках (против утечек)" "10. Hysteria2: ответ чужим запросам" "11. Убрать прежние имена сайта" "12. Поток vision у REALITY" "13. Каскад через зарубежный сервер" "14. SSH: вход только по ключам" "15. Сайт-заглушка на 80 и 8443" "" "0. Назад"
-    ask_num "Выбор [0-15]: "; c=$REPLY
+    box "Протоколы, порты и маскировка" "1. Показать протоколы и порты" "2. Сменить сайт маскировки" "3. Сменить порт протокола" "4. Выключить или включить протокол" "5. Сменить отпечаток клиента" "6. Второй REALITY на высоком порту" "7. Панель и подписка: по IP или по домену" "8. Раздельная маршрутизация" "9. DNS в подписках (против утечек)" "10. Hysteria2: ответ чужим запросам" "11. Убрать прежние имена сайта" "12. Поток vision у REALITY" "13. Каскад через зарубежный сервер" "14. SSH: вход только по ключам" "15. Сайт-заглушка на 80 и 8443" "16. Проверить маскировку и сменить мёртвую" "" "0. Назад"
+    ask_num "Выбор [0-16]: "; c=$REPLY
     case $c in
       1) run_action net_show; pause ;;
       2) run_action n_site; pause ;;
@@ -4027,6 +4124,7 @@ menu_net() {
       13) run_action n_cascade; pause ;;
       14) run_action n_keys; pause ;;
       15) run_action decoy_sync; pause ;;
+      16) run_action sni_auto; pause ;;
       0 | "") return 0 ;;
       *) echo "Нет такого пункта." ;;
     esac
@@ -4121,12 +4219,12 @@ cmd_uninstall() { # [--yes] [--no-backup] [--dry-run]
       *) die "kit uninstall [--yes] [--no-backup] [--dry-run]" ;;
     esac
   done
-  local -a units=(x-ui kit-sub kit-limit.timer kit-limit.service kit-update.timer kit-update.service)
+  local -a units=(x-ui kit-sub kit-limit.timer kit-limit.service kit-update.timer kit-update.service kit-mask.timer kit-mask.service)
   local -a paths=(/usr/local/x-ui /etc/x-ui /var/log/x-ui /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /var/www/kit
     /etc/nginx/kit-stream.conf /etc/nginx/conf.d/kit.conf /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert /etc/cron.d/kit-nginx-reload
     /root/cert/ip /root/cert/custom /root/cert/self /root/cert/domain /root/3x-ui.txt /usr/bin/x-ui
     /etc/fail2ban/jail.d/3x-ipl.conf /etc/fail2ban/jail.d/3x-ipl-backend.conf /etc/fail2ban/filter.d/3x-ipl.conf /etc/fail2ban/action.d/3x-ipl.conf
-    /var/log/3x-ui-install.log /var/log/kit-install-check.log /var/log/kit-domain-cert.log /var/log/kit-update.log)
+    /var/log/3x-ui-install.log /var/log/kit-install-check.log /var/log/kit-domain-cert.log /var/log/kit-update.log /var/log/kit-mask.log)
   local -a ports=()
   mapfile -t ports < <(uninstall_ports)
 
@@ -4267,6 +4365,7 @@ case "$cmd_key" in
   "reality add") shift 2; reality_add "$@" ;;
   "panel update") shift 2; panel_update "$@" ;;
   "__limit-timer on") limit_timer_on ;;
+  "__mask-timer on") mask_timer_on ;;
   "__xver "*) # служебная: xver у всех REALITY со своим доменом (возврат после неудачного --restore)
     [[ ${2:-} =~ ^[01]$ ]] || exit 1
     while read -r _id; do
@@ -4275,6 +4374,7 @@ case "$cmd_key" in
   "__links "*) links_block "${2:-}" "${3:-}" ;;
   "__subextra "*) # служебная: её зовёт kit update уже новой версией, поэтому заодно догоняем таймер лимита (старый kit его не ставит)
     limit_timer_enabled || limit_timer_on >/dev/null 2>&1 || true
+    mask_timer_enabled || mask_timer_on >/dev/null 2>&1 || true
     (mt_sync) >/dev/null 2>&1 || true # ссылка MTProto в панели и секреты под нынешний сайт (1.2.1)
     (grace_cleanup) >/dev/null 2>&1 || true
     (cascade_fallback_sync) >/dev/null 2>&1 || true # резервная ссылка в подписки на серверах, где каскад включён старыми версиями
