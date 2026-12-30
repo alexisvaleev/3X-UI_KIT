@@ -7,7 +7,7 @@ Hysteria2, XHTTP и VLESS-WS — на одном порту 443, с единой
 это открытый порт и след для сканеров, поэтому зоопарк по умолчанию не ставится. Домен не обязателен.
 
 ```
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.9.1/scripts/3x-ui.sh)
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/3x-ui.sh -o "$f"; echo "24f693faba1a9b3fd6252c910999389b49227cb964552dc600810f1e85743972  $f" | sha256sum -c -; bash "$f" -y)
 ```
 
 Требования: Ubuntu 22.04/24.04 или Debian 12/13, root по SSH, свободные порты 80 и 443.
@@ -15,6 +15,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.9.
 
 > Проект — открытые скрипты для собственного сервера. Это не VPN-сервис: услуг связи не оказываем,
 > доступа к чужим серверам не даём. Соблюдение законов вашей страны — на владельце сервера.
+
+По умолчанию KIT сам проверяет службы и сохраняет семь ежедневных копий. Для проверки
+состояния выполните `kit care status`. [Как работает обслуживание](manuals/3x-ui.md#обслуживание-в-версии-20).
+Уберите `-y`, если хотите пройти установку с вопросами.
 
 ## Что внутри
 
@@ -53,7 +57,7 @@ NAT у хостера (серый IP не сможет принимать кли
 Домены `.ru`/`.su`/`.рф` пойдут напрямую с входного сервера, всё остальное — через зарубежный IP:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v1.9.1/scripts/kit-cascade.sh)
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/kit-cascade.sh -o "$f"; echo "412f0fe757115d5000a8e0cf2777d901f5b50b2080d65d5fc11899db704a6ac9  $f" | sha256sum -c -; bash "$f")
 ```
 
 Или вручную на самих серверах:

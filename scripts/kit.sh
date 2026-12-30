@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.9.1"
+KIT_VERSION="2.0.0"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -102,7 +102,11 @@ dns_a() { # домен → IPv4 по одному в строке
 # shellcheck disable=SC1090
 . "$XUI_ENV"; . "$KIT_ENV"
 
+CARE_STATE=/etc/kit/care
 API=""; API_OK=no
+case ${1:-} in
+  care|__care|__care-setup|__snapshot) ;;
+  *)
 # Панель может перезапускаться (продление сертификата, обновление): не принимаем короткое
 # «нет ответа» за устаревший токен и не выпускаем новый без нужды.
 for _attempt in 1 2 3 4 5; do
@@ -112,7 +116,7 @@ for _attempt in 1 2 3 4 5; do
   done
   sleep 1
 done
-if [[ $API_OK == no && -x /usr/local/x-ui/x-ui ]]; then
+if [[ $API_OK == no && ${KIT_BACKGROUND:-no} != yes && ${1:-} != check && ${1:-} != fix && -x /usr/local/x-ui/x-ui ]]; then
   # Токен из файла не подошёл (после обновления с 1.0, смены токена, переустановки панели). Токены хранятся хэшами, прочитать
   # нельзя, но команда панели выпускает отдельный токен «cli-fallback», не трогая остальные: берём его и сохраняем в файл.
   new_token=$(/usr/local/x-ui/x-ui setting -getApiToken 2>/dev/null | sed -n 's/^apiToken: *//p' | tail -1 | tr -d '[:space:]' || true)
@@ -142,6 +146,9 @@ if [[ $API_OK == no ]]; then
   if [[ $(curl -sk -m 5 -o /dev/null -w '%{http_code}' "https://127.0.0.1:$XUI_PANEL_PORT/" 2>/dev/null || true) =~ ^[1-5] ]]; then scheme=https; else scheme=http; fi
   API="$scheme://127.0.0.1:$XUI_PANEL_PORT/$XUI_WEB_BASE_PATH/panel/api"
 fi
+
+  ;;
+esac
 
 api() { # METHOD path [json]
   local out code
@@ -1108,7 +1115,7 @@ routes_sync() { # [--quiet]
   local -A nameport2=()
   [[ ${1:-} == --quiet ]] && quiet=yes
   [[ -f $ROUTES_CONF ]] || { [[ $quiet == yes ]] && return 0; die "Нет $ROUTES_CONF: сервер не в режиме «всё на 443»."; }
-  routes_timer_on
+  [[ -f /etc/cron.d/kit-routes-sync ]] || routes_timer_on
   rows=$(route_rows) || die "Не удалось прочитать маршруты панели. Карта nginx не изменена."
   while IFS=$'\t' read -r name port; do
     [[ -n $name || -n $port ]] || continue
@@ -1333,10 +1340,10 @@ check_subscription() {
   if [[ $up == http://* && -n $sub_cert ]]; then
     c_bad subtls "у встроенной подписки 3X-UI включён TLS (сертификат $sub_cert), а kit-sub ходит к ней по http – подписка не отвечает"
   fi
-  body=$(mktemp)
   [[ -n $(jq -r '.cert // empty' "$cfg") ]] && scheme=https
   sid=$(clients 2>/dev/null | jq -r '[.[] | .subId // empty | select(. != "")][0] // empty' 2>/dev/null || true)
   [[ -n $sid ]] || { c_info "пользователей нет, подписку проверить нечем"; return 0; }
+  body=$(mktemp)
   for ua in "Happ/1.0" "HiddifyNext/2.0" "v2rayN/7.0" "clash-verge/v2"; do
     : >"$body"
     code=$(curl -sgk -m 10 -A "$ua" -o "$body" -w '%{http_code}' "$scheme://127.0.0.1:$port$path$sid" 2>/dev/null || true)
@@ -1785,10 +1792,12 @@ fix_plan() {
 }
 
 cmd_fix() {
-  routes_timer_on
-  mask_timer_enabled || mask_timer_on >/dev/null 2>&1 || true
   local dry=no c pass plan
   case ${1:-} in --dry-run) dry=yes ;; "") ;; *) die "kit fix [--dry-run]" ;; esac
+  if [[ $dry == no ]]; then
+    care_setup
+    mask_timer_enabled || mask_timer_on >/dev/null 2>&1 || true
+  fi
   echo "${B}kit fix${N} – безопасные исправления (службы, права, автообновление, сертификат, время)"
   echo
   CHECK_QUIET=yes; run_checks; CHECK_QUIET=no
@@ -1847,26 +1856,60 @@ panel_healthy() { # ждём ответа панели до 60 секунд
 # проверенные архив панели, x-ui.sh и ядро Xray, миграция базы. Сертификаты и настройки не трогает
 # (официальный update.sh при отсутствии сертификата сам выпускает его и включает TLS и ставит fail2ban).
 # С 3X-UI 3.13 панель хранит outbounds в формате Xray 26.12.22, поэтому ставим панель и ядро вместе.
+panel_rollback() {
+  local bak=$1
+  warn "Возвращаю панель и базу из $bak"
+  [[ -s $bak/usr-local-x-ui/x-ui && -s $bak/x-ui.db ]] || return 1
+  systemctl stop x-ui || return 1
+  cp -a "$bak/usr-local-x-ui/." /usr/local/x-ui/ || return 1
+  cp -a "$bak/etc-x-ui/." /etc/x-ui/ || return 1
+  cp "$bak/x-ui.db" /etc/x-ui/x-ui.db.new || return 1
+  chmod 600 /etc/x-ui/x-ui.db.new || return 1
+  rm -f /etc/x-ui/x-ui.db-wal /etc/x-ui/x-ui.db-shm /etc/x-ui/x-ui.db-journal || return 1
+  mv -f /etc/x-ui/x-ui.db.new /etc/x-ui/x-ui.db || return 1
+  if [[ -f $bak/x-ui.service ]]; then cp -a "$bak/x-ui.service" /etc/systemd/system/x-ui.service || return 1; fi
+  if [[ -f $bak/x-ui.sh ]]; then install -m 755 "$bak/x-ui.sh" /usr/bin/x-ui || return 1; fi
+  systemctl daemon-reload && systemctl start x-ui && panel_healthy
+}
+
+panel_exit() {
+  local rc=$?
+  trap - EXIT INT TERM HUP
+  if [[ -n ${PANEL_ROLLBACK:-} ]]; then
+    if panel_rollback "$PANEL_ROLLBACK"; then
+      warn "Прежняя панель снова отвечает."
+    else
+      warn "Откат не завершился. Проверьте x-ui и копию $PANEL_ROLLBACK."
+    fi
+    rc=1
+  fi
+  rm -rf -- "$PANEL_TMP"
+  exit "$rc"
+}
+
 panel_update() {
-  local force=no a arch cur target=${XUI_PIN#v} tmp ts bak got want os_id keep_core core_ok=no
+  local automatic=no force=no a arch cur target=${XUI_PIN#v} tmp ts bak got want os_id keep_core core_ok=no
   for a in "$@"; do
     case $a in
       --force) force=yes ;;
+      --auto) automatic=yes ;;
       *) die "kit panel update [--force]" ;;
     esac
   done
   case "$(uname -m)" in x86_64 | amd64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; *) die "Обновление панели умеет только amd64 и arm64." ;; esac
   cur=$(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1 || true)
   [[ -n $cur ]] || die "Не удалось узнать версию панели."
+  if [[ $automatic == no ]]; then
+    exec 9>/run/kit-update.lock
+    flock -n 9 || die "Обслуживание или обновление уже идёт."
+  fi
   cur=${cur#v}
   if [[ $cur == "$target" && $force == no ]]; then
-    if [[ $(xray_version || true) != "$XRAY_PIN" ]]; then
-      say "Панель уже $target, ставлю проверенное ядро Xray ${XRAY_PIN#v}"
-      pin_core || die "Не удалось установить ядро Xray ${XRAY_PIN#v}."
+    if [[ $(xray_version || true) == "$XRAY_PIN" ]]; then
+      say "Панель и ядро уже проверенных версий."
       return 0
     fi
-    say "Панель уже $target: это проверенная версия."
-    return 0
+    # Для замены только ядра тоже нужна полная копия и проверка после запуска.
   fi
   if newer "v$cur" "$XUI_PIN" && [[ $force == no ]]; then
     die "У вас панель $cur новее проверенной $target. Откат не поддерживается; если что-то не работает, пришлите вывод kit → Проверка сервера → Быстрая проверка."
@@ -1893,8 +1936,9 @@ panel_update() {
   # Подключения клиентом до обновления: если они работали, после обновления должны работать так же, иначе вернём прежнюю панель.
   local pre=no
   deep_probe && pre=ok
+  if [[ $automatic == yes && ( $pre != ok || $API_OK != yes ) ]]; then die "Перед обновлением сервер не прошёл проверку."; fi
   # 2. Копия на случай отката (база снимается средствами SQLite).
-  ts=$(date +%Y%m%d-%H%M); bak=/root/x-ui-before-update-$ts
+  ts=$(date +%Y%m%d-%H%M%S); bak=$(mktemp -d "/root/x-ui-before-update-$ts.XXXXXX")
   install -d -m 700 "$bak/etc-x-ui"
   cp -a /usr/local/x-ui "$bak/usr-local-x-ui"
   cp -a /etc/x-ui/. "$bak/etc-x-ui/"
@@ -1910,9 +1954,14 @@ PY
   # 3. Замена файлов. Ядро Xray (проверенное) оставляем: берём его из прежней установки.
   keep_core=$tmp/xray.keep
   cp -a "/usr/local/x-ui/bin/xray-linux-$arch" "$keep_core"
+  PANEL_TMP=$tmp
+  PANEL_ROLLBACK=$bak
+  trap panel_exit EXIT
+  trap 'exit 1' INT TERM HUP
   systemctl stop x-ui
   pkill -f 'mtg-linux-[^ ]* run ' >/dev/null 2>&1 || true
-  install -m 755 "$tmp/x-ui/x-ui" /usr/local/x-ui/x-ui.new && mv -f /usr/local/x-ui/x-ui.new /usr/local/x-ui/x-ui
+  install -m 755 "$tmp/x-ui/x-ui" /usr/local/x-ui/x-ui.new
+  mv -f /usr/local/x-ui/x-ui.new /usr/local/x-ui/x-ui
   for f in "$tmp"/x-ui/bin/*; do
     case ${f##*/} in xray-linux-*) continue ;; esac
     cp -af "$f" /usr/local/x-ui/bin/
@@ -1921,7 +1970,8 @@ PY
   chmod +x "/usr/local/x-ui/bin/mtg-linux-$arch" 2>/dev/null || true
   rm -rf /usr/local/x-ui/bin/tuic-server /usr/local/x-ui/bin/tuic   # TUIC теперь встроен в панель
   install -m 755 "$tmp/x-ui.sh" /usr/local/x-ui/x-ui.sh
-  install -m 755 "$tmp/x-ui.sh" /usr/bin/x-ui.new && mv -f /usr/bin/x-ui.new /usr/bin/x-ui
+  install -m 755 "$tmp/x-ui.sh" /usr/bin/x-ui.new
+  mv -f /usr/bin/x-ui.new /usr/bin/x-ui
   os_id=$(. /etc/os-release && echo "${ID:-}")
   case $os_id in
     ubuntu | debian) [[ -f $tmp/x-ui/x-ui.service.debian ]] && install -m 644 "$tmp/x-ui/x-ui.service.debian" /etc/systemd/system/x-ui.service ;;
@@ -1930,7 +1980,7 @@ PY
   chown -R root:root /usr/local/x-ui
   [[ -f /usr/local/x-ui/bin/config.json ]] && chmod 640 /usr/local/x-ui/bin/config.json
   systemctl daemon-reload
-  /usr/local/x-ui/x-ui migrate >/dev/null 2>&1 || true
+  /usr/local/x-ui/x-ui migrate >/dev/null 2>&1 || die "Не удалось обновить базу панели."
   systemctl enable x-ui >/dev/null 2>&1 || true
   systemctl start x-ui
 
@@ -1943,27 +1993,21 @@ PY
       pin_core && core_ok=yes || true
     fi
   fi
-  if [[ $core_ok == yes ]] && { [[ $pre != ok ]] || { sleep 5; deep_probe; }; }; then
-    systemctl is-active -q x-ui || true
+  if [[ $core_ok == yes ]] && systemctl is-active -q x-ui && panel_healthy &&
+     { [[ $pre != ok ]] || { sleep 5; deep_probe; }; }; then
+    PANEL_ROLLBACK=""
     say "Панель обновлена до $target, ядро Xray ${XRAY_PIN#v} установлено."
     [[ $pre == ok ]] && say "Подключения клиентом после обновления работают (REALITY, XHTTP, Hysteria2)."
     echo "Копию прежней панели можно удалить, когда убедитесь, что всё работает: rm -rf $bak"
     echo "Проверить сервер: ${B}kit → Проверка сервера → Быстрая проверка${N}"
     return 0
   fi
-  warn "Панель или ядро после обновления не отвечают либо подключения клиентом не работают – возвращаю прежние."
-  systemctl stop x-ui || true
-  rm -rf /usr/local/x-ui && cp -a "$bak/usr-local-x-ui" /usr/local/x-ui
-  cp -a "$bak/etc-x-ui/." /etc/x-ui/
-  [[ -f $bak/x-ui.service ]] && cp -a "$bak/x-ui.service" /etc/systemd/system/x-ui.service
-  [[ -f $bak/x-ui.sh ]] && install -m 755 "$bak/x-ui.sh" /usr/bin/x-ui
-  systemctl daemon-reload; systemctl start x-ui || true
-  die "Обновление не удалось, прежние панель и ядро восстановлены ($cur). Копия: $bak. Лог: journalctl -u x-ui -n 50"
+  die "Проверка панели или ядра после обновления не прошла."
 }
 
 cmd_backup() {
   local out tmp p ssl=none c
-  out=/root/kit-backup-$(date +%Y%m%d-%H%M).tar.gz
+  out=${1:-/root/kit-backup-$(date +%Y%m%d-%H%M).tar.gz}
   tmp=$(mktemp -d)
   # shellcheck disable=SC2064 # путь подставляем сразу: при выходе локальной переменной уже нет
   trap "rm -rf -- '$tmp'" EXIT
@@ -4190,10 +4234,10 @@ decoy_acme_webroot() {
   local -a ecc=()
   install -d -m 755 /var/www/kit/.well-known/acme-challenge
   domain=$(panel_conf_py info "$PANEL_CONF" 2>/dev/null | awk '{print $1}') || true
-  for conf in /root/.acme.sh/*/*.conf; do
+  for conf in /root/.acme.sh/*/*.conf /root/cert/ip/.xui-ip-ssl/current/acme/*/*.conf; do
     [[ -f $conf ]] || continue
     dom=$(sed -n "s/^Le_Domain='\(.*\)'$/\1/p" "$conf" | head -n 1)
-    if [[ $dom == "$HOST" ]]; then
+    if [[ $dom == "$HOST" && $conf == /root/.acme.sh/* ]]; then
       have_ip=yes
       [[ $conf == *_ecc/* ]] && ip_ecc=yes
     fi
@@ -4614,7 +4658,7 @@ menu_main() {
       2) menu_net ;;
       3) menu_check ;;
       4) run_action cmd_update; pause ;;
-      5) run_action panel_update; pause ;;
+      5) run_action /usr/local/bin/kit panel update; pause ;;
       6) run_action menu_auto; pause ;;
       7) run_action cmd_backup; pause ;;
       8) run_action cmd_version; pause ;;
@@ -4657,8 +4701,8 @@ cmd_uninstall() { # [--yes] [--no-backup] [--dry-run]
       *) die "kit uninstall [--yes] [--no-backup] [--dry-run]" ;;
     esac
   done
-  local -a units=(x-ui kit-sub kit-limit.timer kit-limit.service kit-update.timer kit-update.service kit-mask.timer kit-mask.service)
-  local -a paths=(/usr/local/x-ui /etc/x-ui /var/log/x-ui /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /var/www/kit
+  local -a units=(kit-care.timer kit-care.service x-ui kit-sub kit-limit.timer kit-limit.service kit-update.timer kit-update.service kit-mask.timer kit-mask.service)
+  local -a paths=(/etc/cron.d/kit-routes-sync /usr/local/x-ui /etc/x-ui /var/log/x-ui /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /var/www/kit
     /etc/nginx/kit-stream.conf /etc/nginx/conf.d/kit.conf /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert /etc/cron.d/kit-nginx-reload
     /root/cert/ip /root/cert/custom /root/cert/self /root/cert/domain /root/3x-ui.txt /usr/bin/x-ui
     /etc/fail2ban/jail.d/3x-ipl.conf /etc/fail2ban/jail.d/3x-ipl-backend.conf /etc/fail2ban/filter.d/3x-ipl.conf /etc/fail2ban/action.d/3x-ipl.conf
@@ -4773,10 +4817,273 @@ ${B}3X-UI KIT $KIT_VERSION${N} – команды (то же самое есть
   kit check [--deep|--fix]   проверка сервера
   kit diag                   срез состояния для разбора сбоев (сокеты, память, логи)
   kit update [--panel]       обновление (--auto и --manual – автообновление)
+  kit care status            обслуживание, копии, сбои (on/off, panel on/off, telegram setup/test/off)
   kit backup                 копия сервера
   kit uninstall              полное удаление (спросит подтверждение; --dry-run – только показать)
   kit version                версии
 EOF
+}
+
+# Обслуживание работает без панели. Не меняем токены, порты и настройки пользователей.
+care_setup() {
+  routes_timer_on
+  [[ ! -f /etc/kit/care-off ]] || return 0
+  cat >/etc/systemd/system/kit-care.service <<'UNIT'
+[Unit]
+Description=3X-UI KIT maintenance
+After=network-online.target x-ui.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/kit __care
+TimeoutStartSec=45min
+TimeoutStopSec=180
+KillMode=mixed
+UNIT
+  cat >/etc/systemd/system/kit-care.timer <<'UNIT'
+[Unit]
+Description=3X-UI KIT service checks and daily backups
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now kit-care.timer
+}
+
+care_verify() {
+  tar -tzf "$1" >/dev/null || return 1
+  python3 - "$1" <<'PY'
+import os, re, shutil, sqlite3, sys, tarfile, tempfile
+from pathlib import Path
+
+archive = Path(sys.argv[1])
+with tarfile.open(archive, "r:gz") as tar, tempfile.TemporaryDirectory() as tmp:
+    db = Path(tmp) / "x-ui.db"
+    for name in ("etc/x-ui/install-result.env", "etc/kit/kit.env", "kit-backup.env", "etc/x-ui/x-ui.db"):
+        item = tar.getmember("./" + name)
+        if not item.isfile() or not item.size:
+            sys.exit("Неполная копия")
+        if name.endswith(".db"):
+            with tar.extractfile(item) as src, db.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+    con = sqlite3.connect(db)
+    if con.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        sys.exit("Повреждена база в копии")
+    con.execute("SELECT id FROM inbounds LIMIT 1")
+    con.close()
+os.chmod(archive, 0o600)
+archive.replace(archive.with_suffix(""))
+copies = sorted(p for p in archive.parent.iterdir() if re.fullmatch(r"auto-\d{8}\.tar\.gz", p.name)
+                and p.is_file() and not p.is_symlink())
+for old in copies[:-7]:
+    old.unlink()
+PY
+}
+
+care_backup() {
+  local dir=/root/kit-backups file
+  file="$dir/auto-$(date +%Y%m%d).tar.gz.part"
+  install -d -m 700 "$dir" || return 1
+  rm -f -- "$file" || return 1
+  if /usr/local/bin/kit __snapshot "$file" >/dev/null && care_verify "$file"; then
+    echo "Копия проверена и сохранена в ${file%.part}"
+    return 0
+  fi
+  rm -f -- "$file"
+  return 1
+}
+
+care_notify() {
+  python3 - "$@" <<'PY'
+import getpass, http.client, json, os, re, sys, tempfile
+from pathlib import Path
+
+config = Path("/etc/kit/telegram.json")
+setup = sys.argv[1] == "setup"
+try:
+    if setup:
+        with open("/dev/tty") as tty, open("/dev/tty", "w") as screen:
+            token = getpass.getpass("Токен Telegram-бота (ввод скрыт) ", stream=screen).strip()
+            print("Chat ID ", end="", flush=True, file=screen)
+            chat = tty.readline().strip()
+    else:
+        token, chat = json.loads(config.read_text())
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"-?\d+", chat):
+        raise ValueError
+    message = " ".join(sys.argv[2:]) or "Проверка уведомлений"
+    conn = http.client.HTTPSConnection("api.telegram.org", timeout=12)
+    conn.request("POST", "/bot" + token + "/sendMessage",
+                 json.dumps({"chat_id": chat, "text": "3X-UI KIT\n" + message}),
+                 {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    if response.status != 200 or json.load(response).get("ok") is not True:
+        raise ValueError
+    if setup:
+        with tempfile.NamedTemporaryFile(mode="w", dir=config.parent, delete=False) as f:
+            json.dump([token, chat], f)
+        os.replace(f.name, config)
+except Exception:
+    sys.exit("Не удалось отправить уведомление. Проверьте доступ к Telegram, токен и Chat ID.")
+PY
+}
+
+care_alert() {
+  local name=$1 status=$2 mark="$CARE_STATE/$1.problem"
+  if [[ $status == ok ]]; then
+    if [[ -f $mark ]]; then
+      if [[ -f /etc/kit/telegram.json && -s $mark ]]; then
+        care_notify send "Восстановлено — $name" || return 0
+      fi
+      rm -f "$mark"
+    fi
+    return 0
+  fi
+  echo "Требуется проверка — $name"
+  touch "$mark"
+  if [[ ! -s $mark && -f /etc/kit/telegram.json ]]; then
+    if care_notify send "Требуется проверка — $name. Выполните kit care status и kit check."; then
+      echo sent >"$mark"
+    fi
+  fi
+}
+
+care_healthy() {
+  local port
+  systemctl is-active -q "$1" || return 1
+  case $1 in
+    x-ui) ss -Hltn "sport = :$XUI_PANEL_PORT" | grep -q . ;;
+    nginx) nginx -t >/dev/null 2>&1 ;;
+    kit-sub)
+      port=$(jq -er '.port | tonumber' /etc/kit-sub/config.json) || return 1
+      ss -Hltn "sport = :$port" | grep -q . ;;
+  esac
+}
+
+care_service() {
+  local unit=$1 fail="$CARE_STATE/$1.failed" last="$CARE_STATE/$1.restart"
+  if ! care_healthy "$unit"; then
+    if [[ ! -e $fail ]]; then touch "$fail"; return 0; fi
+    if systemctl is-enabled -q "$unit" && [[ -z $(find "$last" -mmin -60 -print 2>/dev/null) ]] &&
+       { [[ $unit != nginx ]] || nginx -t >/dev/null 2>&1; }; then
+      touch "$last"
+      echo "Повторный сбой, перезапускаю $unit"
+      systemctl restart "$unit" || true
+      sleep 5
+    fi
+    if ! care_healthy "$unit"; then care_alert "$unit" failed; return 0; fi
+  fi
+  rm -f "$fail"
+  care_alert "$unit" ok
+}
+
+care_certs() {
+  local kind cert name runner=/root/cert/ip/.xui-ip-ssl/renew-v1
+  for kind in ip domain custom; do
+    cert="/root/cert/$kind/fullchain.pem"
+    [[ -e $cert || -L $cert ]] || continue
+    if ! openssl x509 -in "$cert" -noout -checkend 86400 >/dev/null 2>&1; then
+      if [[ $kind == ip && -x $runner && -f /root/cert/ip/.xui-ip-ssl/current/config ]]; then
+        timeout 300 "$runner" >/dev/null 2>&1 || true
+      elif [[ $kind != custom && -x /root/.acme.sh/acme.sh ]]; then
+        name=$HOST
+        if [[ $kind == domain ]]; then
+          name=$(openssl x509 -in "$cert" -noout -subject -nameopt RFC2253 2>/dev/null | sed -n 's/^subject=CN=\([a-zA-Z0-9.-]*\)$/\1/p') || name=""
+        fi
+        if [[ $name =~ ^[a-zA-Z0-9.-]+$ && -f /root/.acme.sh/${name}_ecc/$name.conf ]]; then
+          timeout 300 /root/.acme.sh/acme.sh --renew --ecc -d "$name" >/dev/null 2>&1 || true
+        fi
+      fi
+      if ! openssl x509 -in "$cert" -noout -checkend 86400 >/dev/null 2>&1; then
+        care_alert "tls-$kind" failed
+        continue
+      fi
+      if [[ ${SINGLE:-no} == yes ]] && nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
+    fi
+    care_alert "tls-$kind" ok
+  done
+}
+
+care_panel() {
+  local panel core
+  [[ ! -f $KIT_MANUAL && -f /etc/kit/care-panel ]] && auto_enabled || return 0
+  panel=$(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1) || return 1
+  panel="v${panel#v}"
+  core=$(xray_version) || return 1
+  [[ $panel =~ ^v[0-9]+(\.[0-9]+)+$ && $core =~ ^v[0-9]+(\.[0-9]+)+$ ]] || return 1
+  [[ $panel != "$XUI_PIN" || $core != "$XRAY_PIN" ]] || return 0
+  if newer "$panel" "$XUI_PIN" || newer "$core" "$XRAY_PIN"; then
+    echo "Установленная версия новее закреплённой, пропускаю обновление."
+    return 0
+  fi
+  KIT_BACKGROUND=yes /usr/local/bin/kit __panel-auto
+}
+
+care_run() {
+  local today hour
+  umask 077
+  [[ ! -f /etc/kit/care-off ]] || return 0
+  exec 9>/run/kit-update.lock
+  flock -n 9 || { echo "Идёт обновление, повтор через 5 минут."; return 0; }
+  install -d -m 700 "$CARE_STATE"
+  today=$(date +%Y%m%d)
+  hour=$(date +%Y%m%d%H)
+  care_service x-ui
+  if [[ ${SINGLE:-no} == yes ]]; then care_service nginx; fi
+  if [[ -f /etc/kit-sub/config.json ]]; then care_service kit-sub; fi
+  if [[ $(cat "$CARE_STATE/hour" 2>/dev/null) != "$hour" ]]; then
+    care_certs
+    if KIT_BACKGROUND=yes timeout 180 /usr/local/bin/kit check >/dev/null 2>&1; then
+      care_alert check ok
+    else
+      care_alert check failed
+    fi
+    if [[ $(cat "$CARE_STATE/backup" 2>/dev/null) != "$today" ]]; then
+      if care_backup; then
+        echo "$today" >"$CARE_STATE/backup"
+        care_alert backup ok
+      else
+        care_alert backup failed
+      fi
+    fi
+    echo "$hour" >"$CARE_STATE/hour"
+  fi
+  # Обновляем ночью, один раз за сутки, только после успешной копии и диагностики.
+  if [[ ${hour:8} == 02 && $(cat "$CARE_STATE/backup" 2>/dev/null) == "$today" &&
+        $(cat "$CARE_STATE/panel" 2>/dev/null) != "$today" && ! -e $CARE_STATE/check.problem ]]; then
+    echo "$today" >"$CARE_STATE/panel"
+    if care_panel; then care_alert panel ok; else care_alert panel failed; fi
+  fi
+  date '+%F %T' >"$CARE_STATE/last"
+}
+
+cmd_care() {
+  local file
+  case "${1:-status} ${2:-}" in
+    "on ") rm -f /etc/kit/care-off; care_setup ;;
+    "off ") touch /etc/kit/care-off; systemctl disable --now kit-care.timer ;;
+    "panel on") touch /etc/kit/care-panel ;;
+    "panel off") rm -f /etc/kit/care-panel ;;
+    "telegram setup"|"telegram test") care_notify "$2" ;;
+    "telegram off") rm -f /etc/kit/telegram.json ;;
+    "status ")
+      if systemctl is-active -q kit-care.timer && [[ ! -f /etc/kit/care-off ]]; then echo "Обслуживание включено"; else echo "Обслуживание выключено"; fi
+      echo "Последний обход — $(cat "$CARE_STATE/last" 2>/dev/null || echo 'ожидается')"
+      echo "Последняя проверенная копия — $(cat "$CARE_STATE/backup" 2>/dev/null || echo 'ожидается') в /root/kit-backups"
+      if [[ -f /etc/kit/care-panel && ! -f $KIT_MANUAL && ! -f /etc/kit/care-off ]] && auto_enabled; then echo "Панель и ядро обновляются автоматически"; else echo "Панель и ядро обновляются вручную"; fi
+      if [[ -f /etc/kit/telegram.json ]]; then echo "Уведомления Telegram включены"; else echo "Уведомления Telegram выключены"; fi
+      for file in "$CARE_STATE"/*.problem; do
+        [[ -f $file ]] || continue
+        file=${file##*/}; echo "Требуется проверка — ${file%.problem}"
+      done ;;
+    *) die "kit care status | on | off | panel on/off | telegram setup/test/off" ;;
+  esac
 }
 
 # Регистр и «users» вместо «user» не должны ломать команду; имя пользователя (третье слово) не трогаем.
@@ -4801,6 +5108,14 @@ case "$cmd_key" in
   "port set") shift 2; port_set "$@" ;;
   "port "*) [[ -z ${2:-} ]] || die "Команда: kit net port имя порт"; net_show ;;
   "reality add") shift 2; reality_add "$@" ;;
+  "care "*) shift; cmd_care "$@" ;;
+  "__care "*) care_run ;;
+  "__snapshot "*) [[ $2 =~ ^/root/kit-backups/auto-[0-9]{8}\.tar\.gz\.part$ ]] || exit 1; cmd_backup "$2" ;;
+  "__care-setup "*)
+    if [[ ${2:-} == fresh && ! -f /etc/kit/care-initialized ]]; then touch /etc/kit/care-panel; fi
+    touch /etc/kit/care-initialized
+    care_setup ;;
+  "__panel-auto "*) panel_update --auto ;;
   "panel update") shift 2; panel_update "$@" ;;
   "__limit-timer on") limit_timer_on ;;
   "__mask-timer on") mask_timer_on ;;
@@ -4811,6 +5126,7 @@ case "$cmd_key" in
     done < <(sni_targets | awk -F'\t' '$2 == "self" {print $1}') ;;
   "__links "*) links_block "${2:-}" "${3:-}" ;;
   "__subextra "*) # служебная: её зовёт kit update уже новой версией, поэтому заодно догоняем таймер лимита (старый kit его не ставит)
+    care_setup
     limit_timer_enabled || limit_timer_on >/dev/null 2>&1 || true
     mask_timer_enabled || mask_timer_on >/dev/null 2>&1 || true
     (mt_sync) >/dev/null 2>&1 || true # ссылка MTProto в панели и секреты под нынешний сайт (1.2.1)

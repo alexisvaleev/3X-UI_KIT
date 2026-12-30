@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.13.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-25).
 XUI_INSTALL_SHA256="e49438bffd86e2dce46ea61cb612e622fb9e109cdcfc46661b20f76d9eff4238"
-KIT_VERSION="1.9.1"
+KIT_VERSION="2.0.0"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -465,7 +465,7 @@ issue_domain_cert() {
 acme_webroot_sync() {
   local conf dom
   install -d -m 755 /var/www/kit/.well-known/acme-challenge
-  for conf in /root/.acme.sh/*/*.conf; do
+  for conf in /root/.acme.sh/*/*.conf /root/cert/ip/.xui-ip-ssl/current/acme/*/*.conf; do
     [[ -f $conf ]] || continue
     dom=$(sed -n "s/^Le_Domain='\(.*\)'$/\1/p" "$conf" | head -n 1)
     [[ -n $dom && ( $dom == "$HOST" || $dom == "${DOMAIN:-}" ) ]] || continue
@@ -474,6 +474,37 @@ acme_webroot_sync() {
   done
   # nginx перечитывает сертификат по cron /etc/cron.d/kit-nginx-reload – отдельный
   # restart x-ui здесь не нужен и только мешал бы следующим запросам установщика.
+}
+
+# Повтор после временного сбоя, в том числе при повторном запуске установщика.
+retry_ip_cert() {
+  local acme=/root/.acme.sh/acme.sh cert=/root/cert/ip log=/var/log/kit-ip-cert.log rc attempt
+  local -a method=(--standalone --httpport 80)
+  [[ -x $acme && $HOST =~ ^[0-9.]+$ && ! -e $cert/.xui-ip-ssl/current/config ]] || return 1
+  if kit_nginx_on_80; then
+    install -d -m 755 /var/www/kit/.well-known/acme-challenge || return 1
+    method=(--webroot /var/www/kit)
+  elif port_busy 80 tcp; then
+    return 1
+  fi
+  install -m 600 /dev/null "$log" || return 1
+  install -d -m 700 "$cert" || return 1
+  for attempt in 1 2; do
+    rc=0
+    timeout 180 "$acme" --issue -d "$HOST" "${method[@]}" --server letsencrypt \
+      --certificate-profile shortlived --days 6 --keylength ec-384 >>"$log" 2>&1 || rc=$?
+    [[ $rc == 0 || $rc == 2 ]] && break
+    if [[ $attempt == 1 ]]; then sleep 10; fi
+  done
+  [[ $rc == 0 || $rc == 2 ]] || return 1
+  (umask 077; "$acme" --install-cert -d "$HOST" --ecc --fullchain-file "$cert/fullchain.pem" \
+    --key-file "$cert/privkey.pem" --reloadcmd "systemctl restart x-ui" >>"$log" 2>&1) || return 1
+  openssl x509 -in "$cert/fullchain.pem" -noout -checkip "$HOST" 2>/dev/null | grep -q 'does match' || return 1
+  openssl x509 -in "$cert/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert/fullchain.pem" -noout -pubkey | cmp -s - <(openssl pkey -in "$cert/privkey.pem" -pubout) || return 1
+  /usr/local/x-ui/x-ui cert -webCert "$cert/fullchain.pem" -webCertKey "$cert/privkey.pem" >/dev/null 2>&1 || return 1
+  systemctl restart x-ui || return 1
+  connect_panel
 }
 
 # Let's Encrypt не выдал сертификат на IP, а режим со своим доменом без него не работает: предлагаем
@@ -587,7 +618,8 @@ main() {
   # Панель удалили через меню x-ui, а наши файлы остались – убираем их и ставим заново.
   if [[ -f $RESULT ]]; then
     warn "Панель 3X-UI удалена, но остались файлы прошлой установки – убираю их."
-    systemctl disable --now kit-sub kit-update.timer kit-mask.timer >/dev/null 2>&1 || true
+    systemctl disable --now kit-sub kit-update.timer kit-mask.timer kit-limit.timer kit-care.timer kit-care.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/kit-{care,limit}.{service,timer}
     rm -rf /etc/systemd/system/kit-sub.service /etc/systemd/system/kit-update.service /etc/systemd/system/kit-update.timer /etc/systemd/system/kit-mask.service /etc/systemd/system/kit-mask.timer /usr/local/lib/kit-sub /etc/kit-sub /etc/kit /usr/local/bin/kit \
       /etc/cron.d/kit-nginx-reload /etc/cron.d/kit-xui-menu /etc/cron.d/kit-sub-cert /etc/cron.d/kit-routes-sync "$RESULT"
     systemctl daemon-reload
@@ -866,16 +898,13 @@ main() {
   # Установщик 3X-UI мог не получить сертификат на IP (порт 80 закрыт у хостера, лимит
   # Let's Encrypt, сбой). Без него панель осталась бы без TLS, а nginx проксирует её по https:
   # получился бы сервер, который говорит «Готово», а панель не открывается.
-  if [[ $PANEL_SSL == ip && ! -s /root/cert/ip/fullchain.pem ]]; then
+  local limited=no
+  if [[ $PANEL_SSL == ip && ! -s /root/cert/ip/fullchain.pem ]] && ! retry_ip_cert; then
+    limited=yes
     if [[ -n $DOMAIN ]]; then
       ip_cert_self_signed_fallback || die "Остановил установку по вашему выбору. Запустите скрипт снова без --domain (панель будет доступна через SSH-туннель) или позже, когда сертификат на IP снова можно будет получить."
     else
-      if [[ $rerun == yes ]]; then
-        # Сертификат на IP выпускает установщик 3X-UI, а при повторном запуске он не работает.
-        later "Сертификата на IP нет: в прошлый запуск его не получили, а повторный запуск его не выпускает. Ставлю без него: панель будет доступна только через SSH-туннель."
-      else
-        later "Let's Encrypt не выдал сертификат на IP $HOST (порт 80 закрыт у хостера, лимит выпусков или сбой). Ставлю без него: панель будет доступна только через SSH-туннель."
-      fi
+      later "Сертификат на IP $HOST не получен. Проверьте доступность 80/tcp и повторите установку. Пока панель доступна только через SSH-туннель."
       PANEL_SSL=none
       TRUSTED=no
     fi
@@ -972,10 +1001,15 @@ main() {
   fi
   brand_xui_menu
   # Автообновление kit и kit-sub: только подписанные релизы, выключается kit update --manual.
-  /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+  if [[ ! -f /etc/kit/manual-update ]]; then
+    /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
+  fi
   # Общий лимит трафика: у пользователя несколько записей (AmneziaWG считается отдельно), раз в 5 минут их трафик складывается.
   /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
   /usr/local/bin/kit __mask-timer on >/dev/null 2>&1 || later "Автопроверка маскировки не включилась – включите позже: kit fix"
+  local mode=existing
+  [[ $rerun == no ]] && mode=fresh
+  /usr/local/bin/kit __care-setup "$mode" >/dev/null 2>&1 || { limited=yes; later "Обслуживание не включилось. Выполните kit care on."; }
   /usr/local/bin/kit net dns on >/dev/null 2>&1 || later "DNS в подписке не настроился – включите позже: kit net dns on"
 
   # --- файрвол ---
@@ -1037,7 +1071,15 @@ main() {
   } >"$RESULT"
 
   echo
-  echo "${G}${B}Готово! Сервер работает.${N}"
+  if [[ $bad == yes ]]; then
+    echo "${R}${B}Установка завершена с ошибкой проверки. Выполните kit check --deep.${N}"
+    echo "Подробности в /var/log/kit-install-check.log"
+  elif [[ $limited == yes || $SELF_IP_CERT == yes || $TRUSTED != yes ]]; then
+    echo "${Y}${B}Сервер установлен с ограничениями. Проверьте предупреждения ниже.${N}"
+  else
+    echo "${G}${B}Готово! Сервер работает.${N}"
+  fi
+  echo "Проверка служб и резервные копии — kit care status"
   [[ -n $DOMAIN ]] && echo "Маскировка: свой домен ${B}$DOMAIN${N}, сертификат Let's Encrypt продлевается сам."
   [[ $SELF_IP_CERT == yes ]] && later "Сертификат на IP самоподписанный: пользуйтесь ссылками на отдельные подключения, подписка в приложениях может не открыться."
   echo
@@ -1071,6 +1113,7 @@ main() {
     ((${#WARNINGS[@]} > 3)) && wn+=("И ещё $((${#WARNINGS[@]} - 3)): kit → Проверка сервера → Быстрая проверка.")
     tips "На что обратить внимание" "${wn[@]}"
   fi
+  [[ $bad == no && $limited == no ]]
 }
 
 # Официальный установщик 3X-UI закреплённой версии, сверенный по SHA256.
@@ -2439,7 +2482,8 @@ PY
     brand_xui_menu
     /usr/local/bin/kit update --auto >/dev/null 2>&1 || later "Автообновление не включилось – включите позже: kit update --auto"
     /usr/local/bin/kit __limit-timer on >/dev/null 2>&1 || later "Проверка общего лимита трафика не включилась – включите позже: kit fix"
-  /usr/local/bin/kit __mask-timer on >/dev/null 2>&1 || later "Автопроверка маскировки не включилась – включите позже: kit fix"
+    /usr/local/bin/kit __mask-timer on >/dev/null 2>&1 || later "Автопроверка маскировки не включилась – включите позже: kit fix"
+    /usr/local/bin/kit __care-setup restore >/dev/null 2>&1 || later "Обслуживание не включилось. Выполните kit care on."
   fi
 
   # Порты – по подключениям из копии: что слушает не только localhost, то и открываем.

@@ -33,9 +33,14 @@ jobs:
           grep -q "^KIT_VERSION=\"$v\"" scripts/3x-ui.sh
           grep -q "^KIT_VERSION=\"$v\"" scripts/hysteria2.sh
           grep -q "^KIT_VERSION=\"$v\"" scripts/kit.sh
+      - name: Контрольные суммы релиза
+        run: |
+          { echo "# 3X-UI KIT $(cat VERSION)"; sha256sum scripts/{3x-ui.sh,hysteria2.sh,kit.sh,kit-sub.py} VERSION; } | diff -u SHA256SUMS -
       - name: Подпись релиза совпадает с файлами
         run: |
-          grep -Fqx "# 3X-UI KIT $(cat VERSION)" SHA256SUMS
-          grep -v '^#' SHA256SUMS | sha256sum -c -
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/release/v* && ! -e SHA256SUMS.sig ]]; then
+            echo "::notice::Кандидат в релиз ожидает подписи. Для main и тегов подпись обязательна."
+            exit 0
+          fi
           awk '/^KIT_SIGNERS=\(/ {on = 1; next} on && /^\)/ {exit} on && /^ *"/ {gsub(/^ *"|"$/, ""); print "releases@3x-ui-kit namespaces=\"3x-ui-kit-release\" " $0}' scripts/kit.sh >allowed_signers
           ssh-keygen -Y verify -f allowed_signers -I releases@3x-ui-kit -n 3x-ui-kit-release -s SHA256SUMS.sig <SHA256SUMS
