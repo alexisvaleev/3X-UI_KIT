@@ -906,7 +906,11 @@ cmd_update() {
   [[ $panel == no ]] || { panel_update ${force:+--force}; return; }
   # Ночной запуск и ручной не должны встретиться.
   exec 9>/run/kit-update.lock
-  flock -n 9 || die "Обновление уже идёт."
+  if [[ $unattended == yes ]]; then
+    flock -w 300 9 || die "Обслуживание заняло больше пяти минут."
+  else
+    flock -n 9 || die "Идёт обслуживание или обновление."
+  fi
   [[ $unattended == yes ]] && echo "--- $(date '+%F %T') kit $KIT_VERSION: проверяю обновления"
   # Ночной запуск убирает прежние имена сайта, у которых закончился льготный срок (kit net site).
   (grace_cleanup) || true
@@ -1106,7 +1110,7 @@ routes_timer_on() {
   [[ ${SINGLE:-no} == yes && -f $ROUTES_CONF ]] || return 0
   printf '%s\n' \
     '# 3X-UI KIT: карта имён nginx по подключениям панели — правки SNI в панели подхватываются сами.' \
-    '*/2 * * * * root /usr/local/bin/kit net routes sync --quiet' >"$f"
+    '*/2 * * * * root KIT_BACKGROUND=yes /usr/local/bin/kit net routes sync --quiet' >"$f"
   chmod 644 "$f"
 }
 
@@ -1856,6 +1860,46 @@ panel_healthy() { # ждём ответа панели до 60 секунд
 # проверенные архив панели, x-ui.sh и ядро Xray, миграция базы. Сертификаты и настройки не трогает
 # (официальный update.sh при отсутствии сертификата сам выпускает его и включает TLS и ставит fail2ban).
 # С 3X-UI 3.13 панель хранит outbounds в формате Xray 26.12.22, поэтому ставим панель и ядро вместе.
+declare -A XRAY_ZIP_SHA256=(
+  [64]=70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
+  [arm64-v8a]=8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6
+)
+XRAY_MIRRORS=("https://github.com")
+xray_zip_arch() {
+  case "$(uname -m)" in
+    x86_64 | amd64) echo 64 ;;
+    aarch64 | arm64) echo arm64-v8a ;;
+    *) return 1 ;;
+  esac
+}
+xray_fetch_verified() { # каталог; кладёт xray.zip, 0 – сумма совпала
+  local d=$1 arch want got base
+  arch=$(xray_zip_arch) || return 1
+  want=${XRAY_ZIP_SHA256[$arch]}
+  for base in "${XRAY_MIRRORS[@]}"; do
+    curl -fsSL --connect-timeout 10 --max-time 180 --retry 1 -o "$d/xray.zip" \
+      "$base/XTLS/Xray-core/releases/download/$XRAY_PIN/Xray-linux-$arch.zip" 2>/dev/null || continue
+    got=$(sha256sum "$d/xray.zip" | awk '{print $1}')
+    [[ $got == "$want" ]] && return 0
+    warn "Архив ядра Xray с ${base#https://} не прошёл проверку SHA256 – отбрасываю."
+  done
+  return 1
+}
+
+panel_stage_core() {
+  local dir=$1
+  xray_fetch_verified "$dir" || return 1
+  python3 - "$dir" <<'PY'
+from pathlib import Path
+import shutil, sys, zipfile
+
+directory = Path(sys.argv[1])
+with zipfile.ZipFile(directory / "xray.zip") as archive:
+    with archive.open("xray") as src, (directory / "xray.keep").open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+PY
+}
+
 panel_rollback() {
   local bak=$1
   warn "Возвращаю панель и базу из $bak"
@@ -1892,7 +1936,7 @@ panel_update() {
   for a in "$@"; do
     case $a in
       --force) force=yes ;;
-      --auto) automatic=yes ;;
+      --auto) flock -n 9 || die "Нет блокировки обслуживания."; automatic=yes ;;
       *) die "kit panel update [--force]" ;;
     esac
   done
@@ -1933,6 +1977,13 @@ panel_update() {
   tar xzf "$tmp/x-ui.tar.gz" -C "$tmp"
   [[ -s $tmp/x-ui/x-ui ]] || die "В архиве панели нет x-ui. Сервер не тронут."
 
+  keep_core=$tmp/xray.keep
+  if [[ $(xray_version || true) == "$XRAY_PIN" ]]; then
+    cp -a "/usr/local/x-ui/bin/xray-linux-$arch" "$keep_core"
+  else
+    panel_stage_core "$tmp" || die "Не удалось получить проверенный архив ядра. Сервер не тронут."
+  fi
+
   # Подключения клиентом до обновления: если они работали, после обновления должны работать так же, иначе вернём прежнюю панель.
   local pre=no
   deep_probe && pre=ok
@@ -1951,9 +2002,7 @@ dst = sqlite3.connect(sys.argv[2]); src.backup(dst); dst.close(); src.close()
 PY
   say "Копия прежней панели: $bak"
 
-  # 3. Замена файлов. Ядро Xray (проверенное) оставляем: берём его из прежней установки.
-  keep_core=$tmp/xray.keep
-  cp -a "/usr/local/x-ui/bin/xray-linux-$arch" "$keep_core"
+  # 3. Замена файлов. При любом ненулевом выходе возвращаем копию.
   PANEL_TMP=$tmp
   PANEL_ROLLBACK=$bak
   trap panel_exit EXIT
@@ -1984,17 +2033,15 @@ PY
   systemctl enable x-ui >/dev/null 2>&1 || true
   systemctl start x-ui
 
-  # 4. Ядро Xray ставим до проверки подключений: 3X-UI 3.13 хранит outbounds в формате Xray 26.12.22.
-  if panel_healthy && [[ $(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1) == "$target" ]]; then
-    if [[ $(xray_version || true) == "$XRAY_PIN" ]]; then
-      core_ok=yes
-    else
-      say "Ставлю проверенное ядро Xray ${XRAY_PIN#v} (нужно панели $target)"
-      pin_core && core_ok=yes || true
-    fi
+  # 4. Запуск и проверка версии до проверки подключений.
+  local installed
+  if panel_healthy; then
+    installed=$(/usr/local/x-ui/x-ui -v 2>/dev/null | head -1 || true)
+    if [[ ${installed#v} == "$target" && $(xray_version || true) == "$XRAY_PIN" ]]; then core_ok=yes; fi
   fi
-  if [[ $core_ok == yes ]] && systemctl is-active -q x-ui && panel_healthy &&
-     { [[ $pre != ok ]] || { sleep 5; deep_probe; }; }; then
+  if [[ $core_ok == yes ]] && systemctl is-active -q x-ui &&
+     { [[ $pre != ok ]] || { sleep 5; deep_probe; }; } &&
+     { [[ $automatic != yes ]] || KIT_BACKGROUND=yes timeout 180 /usr/local/bin/kit check >/dev/null 2>&1; }; then
     PANEL_ROLLBACK=""
     say "Панель обновлена до $target, ядро Xray ${XRAY_PIN#v} установлено."
     [[ $pre == ok ]] && say "Подключения клиентом после обновления работают (REALITY, XHTTP, Hysteria2)."
@@ -5037,6 +5084,7 @@ care_run() {
   care_service x-ui
   if [[ ${SINGLE:-no} == yes ]]; then care_service nginx; fi
   if [[ -f /etc/kit-sub/config.json ]]; then care_service kit-sub; fi
+  if [[ -f /etc/kit/ip-pending ]]; then care_alert ip-certificate failed; else care_alert ip-certificate ok; fi
   if [[ $(cat "$CARE_STATE/hour" 2>/dev/null) != "$hour" ]]; then
     care_certs
     if KIT_BACKGROUND=yes timeout 180 /usr/local/bin/kit check >/dev/null 2>&1; then

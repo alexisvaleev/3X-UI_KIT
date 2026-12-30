@@ -7,7 +7,7 @@ Hysteria2, XHTTP и VLESS-WS — на одном порту 443, с единой
 это открытый порт и след для сканеров, поэтому зоопарк по умолчанию не ставится. Домен не обязателен.
 
 ```
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/3x-ui.sh -o "$f"; echo "24f693faba1a9b3fd6252c910999389b49227cb964552dc600810f1e85743972  $f" | sha256sum -c -; bash "$f" -y)
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/3x-ui.sh -o "$f"; echo "d3b992b8e32590c6809146ee6b02c5e3944e3aafcf2ada049d303f49fa104360  $f" | sha256sum -c -; bash "$f" -y)
 ```
 
 Требования: Ubuntu 22.04/24.04 или Debian 12/13, root по SSH, свободные порты 80 и 443.

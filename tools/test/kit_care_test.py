@@ -1,4 +1,5 @@
 """Run the actual maintenance functions with temporary paths and stub services."""
+import hashlib
 import io
 from pathlib import Path
 import re
@@ -206,6 +207,74 @@ timeout() { echo attempt >>events; return 1; }
 if retry_ip_cert; then exit 1; fi
 """, src=INSTALL)
         self.assertEqual((self.root / "events").read_text().splitlines(), ["attempt"] * 2)
+
+    def test_hashes_in_quick_start(self):
+        for file in ("README.md", "manuals/3x-ui.md"):
+            doc = (ROOT / file).read_text()
+            for script in ("3x-ui.sh", "kit-cascade.sh"):
+                data = (ROOT / "scripts" / script).read_bytes().replace(b"\r\n", b"\n")
+                line = next(line for line in doc.splitlines() if f"/scripts/{script} " in line)
+                self.assertIn(hashlib.sha256(data).hexdigest(), line)
+                self.assertLess(line.index("sha256sum -c"), line.index('bash "$f"'))
+
+    def test_verified_core_before_stop(self):
+        import zipfile
+        with zipfile.ZipFile(self.root / "source.zip", "w") as archive:
+            archive.writestr("xray", b"test core")
+        checksums = r"^declare -A XRAY_ZIP_SHA256=\(.*?^\)"
+        self.assertEqual(re.search(checksums, KIT, re.S | re.M)[0],
+                         re.search(checksums, INSTALL, re.S | re.M)[0])
+        names = "xray_fetch_verified panel_stage_core"
+        common = """
+xray_zip_arch() { echo 64; }
+declare -A XRAY_ZIP_SHA256
+XRAY_MIRRORS=(https://example.invalid)
+XRAY_PIN=v1
+curl() { cp source.zip xray.zip; }
+"""
+        self.shell(names, common + "XRAY_ZIP_SHA256[64]=bad\npanel_stage_core .", ok=False)
+        self.assertFalse((self.root / "xray.keep").exists())
+        self.shell(names, common + "XRAY_ZIP_SHA256[64]=$(sha256sum source.zip | cut -d' ' -f1)\npanel_stage_core .")
+        self.assertEqual((self.root / "xray.keep").read_bytes(), b"test core")
+        panel = function("panel_update")
+        self.assertLess(panel.index("panel_stage_core"), panel.index("systemctl stop x-ui"))
+
+    def test_pending_tls_only_allows_incomplete_install(self):
+        start = INSTALL.index("  local resume_tls=no")
+        end = INSTALL.index("  # Панель удалили", start)
+        guard = INSTALL[start:end].replace("/etc/", "etc/").replace("/usr/", "usr/")
+        common = """
+RESULT=existing XUI_ENV=credentials
+mkdir -p etc/kit usr/local/x-ui
+touch existing credentials usr/local/x-ui/x-ui
+chmod +x usr/local/x-ui/x-ui
+die() { exit 1; }
+"""
+        self.shell("", common + guard, ok=False)
+        self.shell("", common + "touch etc/kit/ip-pending\n" + guard + 'test "$resume_tls" = yes\n')
+        self.assertIn('if [[ -f $RESULT && $resume_tls == no ]]; then', INSTALL)
+
+    def test_managed_renewal(self):
+        self.shell("care_certs care_alert", """
+mkdir -p root/cert/ip/.xui-ip-ssl/current
+touch root/cert/ip/{fullchain.pem,.xui-ip-ssl/current/config,.xui-ip-ssl/renew-v1}
+chmod +x root/cert/ip/.xui-ip-ssl/renew-v1
+openssl() { test -f renewed; }
+timeout() { [[ $2 == */renew-v1 ]] && touch renewed; }
+care_certs
+test -e renewed
+test ! -e tls-ip.problem
+""")
+
+    def test_lock_blocks_concurrent_jobs(self):
+        self.shell("care_run", """
+mkdir -p run
+exec 8>run/kit-update.lock
+flock -n 8
+care_service() { echo unexpected >events; }
+care_run
+test ! -e events
+""")
 
     def test_install_status(self):
         start = INSTALL.index('  if [[ $bad == yes ]]; then', INSTALL.index('chk=$(/usr/local/bin/kit check --deep'))

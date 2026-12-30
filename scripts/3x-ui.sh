@@ -612,11 +612,14 @@ main() {
   local sysv
   sysv=$(systemctl --version 2>/dev/null | awk 'NR == 1 {print $2}')
   [[ $sysv =~ ^[0-9]+$ ]] && ((sysv < 247)) && die "Версия systemd ($sysv) слишком старая, нужна 247 и новее: Ubuntu 22.04 и новее, Debian 11 и новее. На этой системе подписка не запустится – поставьте поддерживаемую."
-  if [[ -f $RESULT && -x /usr/local/x-ui/x-ui ]]; then
+  local resume_tls=no
+  if [[ -f /etc/kit/ip-pending && -f $XUI_ENV && -x /usr/local/x-ui/x-ui ]]; then
+    resume_tls=yes
+  elif [[ -f $RESULT && -x /usr/local/x-ui/x-ui ]]; then
     die "3X-UI уже установлена этим скриптом. Управление: команда x-ui, данные для входа: cat $RESULT"
   fi
   # Панель удалили через меню x-ui, а наши файлы остались – убираем их и ставим заново.
-  if [[ -f $RESULT ]]; then
+  if [[ -f $RESULT && $resume_tls == no ]]; then
     warn "Панель 3X-UI удалена, но остались файлы прошлой установки – убираю их."
     systemctl disable --now kit-sub kit-update.timer kit-mask.timer kit-limit.timer kit-care.timer kit-care.service >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/kit-{care,limit}.{service,timer}
@@ -719,7 +722,7 @@ main() {
     systemctl stop nginx >/dev/null 2>&1 || true
   fi
   # Повтор после сбоя без --cert: ваш сертификат из прошлого запуска лежит в /root/cert/custom – берём его,
-  # а не просим Let's Encrypt (повторный запуск его не выпускает: это делает установщик 3X-UI один раз).
+  # Используем его и при повторной установке.
   if [[ $PANEL_SSL == auto && -f $XUI_ENV && -s /root/cert/custom/fullchain.pem && -s /root/cert/custom/privkey.pem ]] \
      && openssl x509 -in /root/cert/custom/fullchain.pem -noout -checkend 0 >/dev/null 2>&1; then
     ucert=/root/cert/custom/fullchain.pem; ukey=/root/cert/custom/privkey.pem; PANEL_SSL=custom
@@ -898,12 +901,13 @@ main() {
   # Установщик 3X-UI мог не получить сертификат на IP (порт 80 закрыт у хостера, лимит
   # Let's Encrypt, сбой). Без него панель осталась бы без TLS, а nginx проксирует её по https:
   # получился бы сервер, который говорит «Готово», а панель не открывается.
-  local limited=no
-  if [[ $PANEL_SSL == ip && ! -s /root/cert/ip/fullchain.pem ]] && ! retry_ip_cert; then
+  local limited=no pending_ip=no
+  if [[ $PANEL_SSL == ip && ( ! -s /root/cert/ip/fullchain.pem || ( $resume_tls == yes && $API != https://* ) ) ]] && ! retry_ip_cert; then
     limited=yes
     if [[ -n $DOMAIN ]]; then
       ip_cert_self_signed_fallback || die "Остановил установку по вашему выбору. Запустите скрипт снова без --domain (панель будет доступна через SSH-туннель) или позже, когда сертификат на IP снова можно будет получить."
     else
+      pending_ip=yes
       later "Сертификат на IP $HOST не получен. Проверьте доступность 80/tcp и повторите установку. Пока панель доступна только через SSH-туннель."
       PANEL_SSL=none
       TRUSTED=no
@@ -991,6 +995,20 @@ main() {
 
   step "Защита и обновления"
   install_kit_cli
+  if [[ $pending_ip == yes ]]; then
+    touch /etc/kit/ip-pending
+  elif [[ $resume_tls == yes && $TRUSTED == yes ]]; then
+    if [[ $SINGLE != yes ]]; then
+      # Предыдущий запуск оставил панель на localhost. Вернуть внешний адрес можно только после проверки TLS.
+      [[ $API == https://* ]] || die "Панель не перешла на HTTPS. Оставил доступ через SSH."
+      local settings
+      settings=$(api POST setting/all '{}')
+      api POST setting/update "$(jq -c '.webListen = ""' <<<"$settings")" >/dev/null
+      systemctl restart x-ui
+      wait_panel
+    fi
+    rm -f /etc/kit/ip-pending
+  fi
   if [[ $TRUSTED == yes ]]; then
     /usr/local/bin/kit __subextra >/dev/null 2>&1 || later "Адреса Clash и JSON на странице подписки не подключились: kit update --force"
   fi
