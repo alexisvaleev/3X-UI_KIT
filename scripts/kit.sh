@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="1.9.0"
+KIT_VERSION="1.9.1"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -1075,13 +1075,19 @@ check_xray() {
 # Подключения за nginx (слушают localhost): карта имён nginx должна совпадать с сайтами в подключениях
 # (serverNames у REALITY и XHTTP, fakeTlsDomain у MTProto), а 443/tcp – кто-то слушать.
 route_rows() { # «имя<TAB>порт» подключений за nginx — все имена, не только первое
-  inbounds_list 2>/dev/null | jq -r '.[] | select(.listen == "127.0.0.1")
-    | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $st
-    | (.settings | if type == "string" then (try fromjson catch {}) else . end) as $se
-    | (if (.remark == "REALITY" or .remark == "XHTTP") then (($st.realitySettings.serverNames // [])[] | select(. != null and . != ""))
-       elif .protocol == "mtproto" then ($se.fakeTlsDomain // empty)
-       else empty end) as $n
-    | [$n, .port] | @tsv' 2>/dev/null
+  # Только один полный ответ панели. Пустой массив допустим, пустой поток или ошибка разбора — нет.
+  inbounds_list 2>/dev/null | jq -rs --arg re "$SNI_RE" '
+    def unpack: if type == "string" then fromjson else . end;
+    if length != 1 or (.[0] | type) != "array" then error("inbounds") else .[0][] end
+    | if (.enable | type) != "boolean" then error("enable") else . end
+    | select(.listen == "127.0.0.1" and .enable == true)
+    | (if .remark == "REALITY" or .remark == "XHTTP" then (.streamSettings | unpack | .realitySettings.serverNames)
+       elif .protocol == "mtproto" then [(.settings | unpack | .fakeTlsDomain)]
+       else empty end) as $names
+    | if ($names | type) != "array" or ($names | length) == 0 then error("serverNames") else . end
+    | $names[] as $n
+    | if ($n | test($re)) and (.port | type == "number" and . == floor and . >= 1 and . <= 65535)
+      then [$n, .port] | @tsv else error("route") end' 2>/dev/null
 }
 
 # Панель правит serverNames сама, а карта nginx собирается установщиком — после правки в панели
@@ -1103,10 +1109,10 @@ routes_sync() { # [--quiet]
   [[ ${1:-} == --quiet ]] && quiet=yes
   [[ -f $ROUTES_CONF ]] || { [[ $quiet == yes ]] && return 0; die "Нет $ROUTES_CONF: сервер не в режиме «всё на 443»."; }
   routes_timer_on
-  rows=$(route_rows)
-  [[ -n $rows ]] || { [[ $quiet == yes ]] && return 0; say "Подключений за nginx нет — карту менять нечего."; return 0; }
+  rows=$(route_rows) || die "Не удалось прочитать маршруты панели. Карта nginx не изменена."
   while IFS=$'\t' read -r name port; do
-    [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || continue
+    [[ -n $name || -n $port ]] || continue
+    [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || die "Некорректный маршрут. Карта nginx не изменена."
     if [[ -n ${nameport2[$name]:-} && ${nameport2[$name]} != "$port" ]]; then
       die "Имя $name указано у двух подключений (порты ${nameport2[$name]} и $port): nginx отправит оба в один — оставьте имя только у одного."
     fi
@@ -1132,24 +1138,23 @@ routes_sync() { # [--quiet]
   fi
   cp -p "$ROUTES_CONF" "$bak"
   cat "$tmpf" >"$ROUTES_CONF"
-  if nginx -t >/dev/null 2>&1; then
-    systemctl reload nginx
+  if nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1; then
     local total
-    total=$(sort -u "$bodyf" | grep -c '127\.0\.0\.1:')
+    total=$(awk '$1 != "default" {n++} END {print n+0}' "$bodyf")
     rm -f "$bodyf" "$tmpf" "$bak"
     [[ $quiet == yes ]] || say "Карта nginx пересобрана по подключениям ($total имён), nginx перезагружен."
   else
     cat "$bak" >"$ROUTES_CONF"
     systemctl reload nginx >/dev/null 2>&1 || true
-    die "nginx не принял новую карту (nginx -t) — вернул прежнюю, ничего не сломано."
+    die "nginx не принял новую карту (nginx -t или reload) — вернул прежнюю, ничего не сломано."
   fi
 }
 
 check_routes() {
   local conf=/etc/nginx/kit-stream.conf rows name port bad=0 seen=" " q
   local -A nameport=()
-  rows=$(route_rows) || return 0
-  [[ -n $rows ]] || return 0 # режим с отдельными портами
+  rows=$(route_rows) || { c_bad "" "не удалось прочитать маршруты панели, карта nginx не проверена"; return 0; }
+  [[ -n $rows || -f $conf ]] || return 0 # режим с отдельными портами
   if [[ ! -f $conf ]]; then
     c_bad "" "подключения ждут nginx, а его конфига нет (kit-stream.conf): запустите установщик ещё раз: bash 3x-ui.sh"; return 0
   fi
@@ -1168,6 +1173,14 @@ check_routes() {
       bad=1; c_bad route "карта nginx не знает сайт $name (порт $port): клиенты уйдут на заглушку"
     fi
   done <<<"$rows"
+  # Лишние ключи остаются после ручного удаления/выключения подключения: до ближайшей синхронизации
+  # они ещё могут уводить посторонний запрос с 443/tcp в уже закрытый порт вместо заглушки.
+  local mname mtarget
+  while read -r mname mtarget _; do
+    [[ $mname =~ $SNI_RE && $mtarget =~ ^127\.0\.0\.1:[0-9]+\;$ ]] || continue
+    [[ -z ${nameport[$mname]:-} ]] || continue
+    c_warn "карта nginx ещё содержит прежнее имя $mname – синхронизация уберёт её сама или сразу: kit net routes sync"
+  done <"$conf"
   # Старый процесс nginx работает и со сломанным конфигом, но первая же перезагрузка (или reload) его уронит.
   if ! nginx -t >/dev/null 2>&1; then
     bad=1; c_bad route "конфиг nginx не проходит проверку (nginx -t): сейчас работает прежний, но после перезагрузки nginx не поднимется"
@@ -1189,14 +1202,16 @@ check_routes() {
     cc=$(cat /proc/sys/net/netfilter/nf_conntrack_count); cm=$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo 0)
     if ((cm > 0 && cc * 100 / cm > 85)); then
       bad=1; c_bad "" "conntrack заполнен на $((cc * 100 / cm))% ($cc из $cm): новые соединения начнут отбрасываться, kit diag"
+    elif ((cm > 0 && cm < 32768)); then
+      c_warn "conntrack max низкий ($cm): при нагрузке ядро начнёт молча ронять пакеты. Обычно для VPN-сервера поднимают до 131072 через /etc/sysctl.d/99-conntrack.conf"
     fi
   fi
   local mem_mb
   mem_mb=$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo)
   if ((mem_mb < 1500)); then
     local ib
-    ib=$(inbounds_list 2>/dev/null | jq 'length' 2>/dev/null || echo 0)
-    ((ib > 6)) && c_warn "RAM ${mem_mb} МБ при $ib подключениях: при нагрузке возможен OOM, поднимите память или отключите лишние протоколы"
+    ib=$(inbounds_list 2>/dev/null | jq '[.[] | select(.enable == true)] | length' 2>/dev/null || echo 0)
+    ((ib > 6)) && c_warn "RAM ${mem_mb} МБ при $ib включённых подключениях: при нагрузке возможен OOM, поднимите память или отключите лишние протоколы"
   fi
   ((bad)) || c_ok "карта nginx совпадает с сайтами подключений"
 }
@@ -1205,7 +1220,13 @@ check_services() {
   local pid u
   if systemctl is-active -q x-ui; then c_ok "служба x-ui работает"; else c_bad svc:x-ui "служба x-ui не работает (journalctl -u x-ui -n 50)"; fi
   if [[ ${SINGLE:-no} == yes ]]; then
-    if systemctl is-active -q nginx; then c_ok "nginx работает"; else c_bad svc:nginx "nginx не работает (journalctl -u nginx -n 50)"; fi
+    if systemctl is-active -q nginx; then
+      c_ok "nginx работает"
+      local wc
+      # Ошибку конфига отдельно покажет check_routes. Не прерываем остальные проверки.
+      wc=$(nginx -T 2>/dev/null | awk '$1 == "worker_connections" && !seen++ {sub(/;$/, "", $2); print $2}') || wc=""
+      if [[ $wc =~ ^[0-9]+$ ]] && ((wc < 2048)); then c_warn "nginx worker_connections низкий ($wc): через nginx идёт по два соединения на клиента, при нагрузке поднимите до 4096 и worker_rlimit_nofile примерно до 8192"; fi
+    else c_bad svc:nginx "nginx не работает (journalctl -u nginx -n 50)"; fi
   fi
   if [[ -f /usr/local/lib/kit-sub/kit_sub.py ]]; then
     if systemctl is-active -q kit-sub; then
@@ -1432,19 +1453,34 @@ cmd_diag() { # [--out файл]
 check_masking() {
   local list line sni target host ips
   list=$(inbounds_list 2>/dev/null) || { c_bad "" "не удалось получить подключения из панели (панель не отвечает?)"; return 0; }
-  while IFS=$'\t' read -r name sni target; do
+  while IFS=$'\t' read -r name sni target listen; do
     [[ -n $sni ]] || continue
     if [[ $target == 127.0.0.1:* ]]; then
-      ips=$(dns_a "$sni"); host=${HOST:-}
-      if [[ -n $ips ]] && grep -qx "$host" <<<"$ips"; then c_ok "$name: свой домен $sni указывает на этот сервер"
-      else c_bad "" "$name: свой домен $sni не указывает на этот сервер (A-запись: ${ips:-нет}, нужен $host)"; fi
+      ips=$(dns_a "$sni"); host=$(host_ip)
+      if [[ -z $ips || -z $host ]] || ! grep -qx "$host" <<<"$ips"; then
+        c_bad "" "$name: свой домен $sni не указывает на этот сервер (A-запись: ${ips:-нет}, нужен ${host:-?})"
+      elif [[ $target != "$SELFWEB_TARGET" ]]; then
+        c_warn "$name: свой домен $sni использует нестандартный локальный target $target – kit такой не настраивает"
+      elif ! openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$sni" 2>/dev/null | grep -q 'does match' \
+        || ! openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
+        c_bad "" "$name: нет действующего сертификата для своего домена $sni ($DOMAIN_CERT_DIR) – self-steal не ответит; повторите смену сайта маскировки на $sni"
+      elif [[ ${SINGLE:-no} == yes ]]; then
+        local sd=""
+        [[ -f ${PANEL_CONF:-/etc/nginx/conf.d/kit.conf} ]] && sd=$(selfsteal_domain_in_nginx "${PANEL_CONF:-/etc/nginx/conf.d/kit.conf}" 2>/dev/null) || sd=""
+        if [[ $sd == "$sni" ]] && kit_nginx_listens "$SELFWEB_PORT"; then c_ok "$name: свой домен $sni указывает на этот сервер, self-steal слушает"
+        else c_bad "" "$name: self-steal для своего домена $sni не настроен или не слушает 127.0.0.1:$SELFWEB_PORT – повторите смену сайта маскировки на $sni"; fi
+      else
+        c_ok "$name: свой домен $sni указывает на этот сервер"
+      fi
+    elif [[ $listen == 127.0.0.1 ]] && target_points_here "$target"; then
+      c_bad "" "$name: target REALITY ($target) указывает на этот же сервер – петля nginx → REALITY → nginx. Исправить: kit → Протоколы, порты и маскировка → Сменить сайт маскировки и снова указать $sni (kit включит self-steal) или выбрать чужой сайт"
     elif sni_alive "$sni"; then
       c_ok "$name: сайт маскировки $sni отвечает по TLS 1.3 и HTTP/2"
     else
       c_bad "" "$name: сайт маскировки $sni не отвечает по TLS 1.3 и HTTP/2 – смените его в панели 3X-UI"
     fi
-  done < <(jq -r '.[] | select(.protocol == "vless") | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
-    | select($s.security == "reality") | [.remark, ($s.realitySettings.serverNames[0] // ""), ($s.realitySettings.target // "")] | @tsv' <<<"$list" 2>/dev/null || true)
+  done < <(jq -r '.[] | select(.protocol == "vless" and .enable == true) | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
+    | select($s.security == "reality") | [.remark, ($s.realitySettings.serverNames[0] // ""), ($s.realitySettings.target // ""), (.listen // "")] | @tsv' <<<"$list" 2>/dev/null || true)
   if mask_timer_enabled; then
     c_info "автопроверка маскировки включена (раз в 6 часов, журнал /var/log/kit-mask.log)"
   else
@@ -1647,8 +1683,6 @@ cmd_check() {
   echo "${B}kit check${N} – проверка сервера (ничего не меняет)"
   echo
   CHECK_DEEP=$deep
-  # Прежние имена сайта с истёкшим льготным сроком (после kit net site) – единственное, что kit check убирает сам.
-  (grace_cleanup) || true
   run_checks
   if [[ $deep == yes ]]; then echo; echo "${B}Подключения${N}"; deep_clients; cascade_legtest; fi
   echo
@@ -1698,8 +1732,9 @@ fix_action() { # код
 
 # Имена в карте nginx – по подключениям (строки ищем по внутреннему порту), с проверкой и откатом.
 fix_route() {
-  local conf=/etc/nginx/kit-stream.conf name port cbak g
+  local conf=/etc/nginx/kit-stream.conf name port cbak g rows
   [[ -f $conf ]] || { warn "Нет $conf – запустите установщик ещё раз."; return 0; }
+  rows=$(route_rows) || { warn "Не удалось прочитать маршруты панели. Карта nginx не изменена."; return 0; }
   # Строки льготных имён (прежний сайт после kit net site) ведут на тот же порт – их не переименовываем.
   g=" $(grace_rows | awk -F'\t' '{printf "%s ", $1}')"
   cbak=$(mktemp); cp -p "$conf" "$cbak"
@@ -1707,7 +1742,7 @@ fix_route() {
   while IFS=$'\t' read -r name port; do
     [[ $name =~ $SNI_RE && $port =~ ^[0-9]+$ ]] || continue
     awk -v n="$name" -v p="127.0.0.1:$port;" -v g="$g" '$2 == p && $1 != "default" && !index(g, " " $1 " ") {printf "        %s %s\n", n, p; next} {print}' "$conf" >"$conf.n" && cat "$conf.n" >"$conf"; rm -f "$conf.n"
-  done < <(route_rows)
+  done <<<"$rows"
   say "Сверяю карту nginx с сайтами подключений"
   if nginx -t >/dev/null 2>&1 && systemctl reload nginx; then rm -f "$cbak"
   else cat "$cbak" >"$conf"; rm -f "$cbak"; nginx -t >/dev/null 2>&1 && systemctl reload nginx || true; warn "nginx не принял новую карту – вернул прежнюю."; fi
@@ -1993,6 +2028,11 @@ SNI_POOL=(dl.google.com www.amazon.com www.samsung.com www.yahoo.com www.microso
 # --- поиск сайта-прикрытия среди соседей по подсети (общий код kit и установщика) ---
 
 SNI_RE='^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
+# Свой домен (self-steal): REALITY отправляет чужих гостей в nginx этого же сервера,
+# а не обратно на публичный 443 – иначе получается петля.
+SELFWEB_PORT=10447
+SELFWEB_TARGET=127.0.0.1:10447
+DOMAIN_CERT_DIR=/root/cert/domain
 
 # Бесплатные и динамические имена (sslip.io, work.gd и т. п.) часто используют чужие прокси-серверы: под них маскироваться не стоит.
 SNI_DYN_RE='(^|\.)(sslip\.io|nip\.io|xip\.io|traefik\.me|work\.gd|duckdns\.org|ddns\.net|hopto\.org|zapto\.org|myftp\.biz|dynu\.net|freeddns\.org|no-ip\.(org|biz|info)|nom\.za|tk|ml|ga|cf|gq)$'
@@ -2023,6 +2063,36 @@ sni_quality() {
 host_ip() { # IPv4 сервера
   local h=${HOST:-}
   if [[ $h =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then echo "$h"; else getent ahostsv4 "$h" 2>/dev/null | awk 'NR == 1 {print $1}'; fi
+}
+
+# Имя указывает на этот сервер? Такое имя нельзя использовать как чужой сайт маскировки:
+# fallback REALITY вернётся на тот же 443/tcp и замкнёт петлю.
+site_points_here() { # имя
+  local me ips
+  [[ -z ${HOST:-} || $1 != "$HOST" ]] || return 0
+  [[ -z ${LINK_HOST:-} || $1 != "$LINK_HOST" ]] || return 0
+  me=$(host_ip)
+  [[ $me =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  ips=$(dns_a "$1")
+  [[ -n $ips ]] && grep -qx "$me" <<<"$ips"
+}
+
+# target REALITY указывает на публичный адрес этого же сервера? Локальный self-steal
+# (127.0.0.1:10447) сюда не попадает: он как раз и есть безопасный вариант.
+target_points_here() { # host:port
+  local target=$1 host port me
+  [[ $target == *:* ]] || return 1
+  host=${target%:*}; port=${target##*:}
+  # Петля возникает именно через публичный 443/tcp nginx. Локальный сервис на другом порту
+  # (например, осознанно настроенный decoy) петлей не является.
+  [[ $port == 443 && -n $host ]] || return 1
+  me=$(host_ip)
+  [[ $me =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  if [[ $host =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    [[ $host == "$me" ]]
+  else
+    site_points_here "$host"
+  fi
 }
 
 # Тот же блок /23 (две соседние /24), что и у сервера.
@@ -2065,6 +2135,233 @@ nearby_sites() {
   return 0
 }
 
+# Порт слушает именно наш nginx с конфигом kit (а не чужая программа).
+kit_nginx_listens() { # порт
+  local port=$1 conf=${PANEL_CONF:-/etc/nginx/conf.d/kit.conf}
+  [[ -f $conf ]] || return 1
+  grep -qE "^[[:space:]]*listen[[:space:]]+([^[:space:]]+:)?$port([[:space:]]|;)" "$conf" 2>/dev/null || return 1
+  ss -H -ltnp "sport = :$port" 2>/dev/null | grep -q nginx
+}
+
+# reload nginx возвращается раньше, чем новый worker успевает открыть порт: даём ему пару секунд.
+kit_nginx_ready() { # порт
+  local n
+  for n in 1 2 3 4 5 6; do
+    kit_nginx_listens "$1" && return 0
+    sleep 0.3
+  done
+  return 1
+}
+
+# Сертификат своего домена уже есть и ещё действует?
+self_cert_valid() { # домен
+  [[ -s $DOMAIN_CERT_DIR/fullchain.pem && -s $DOMAIN_CERT_DIR/privkey.pem ]] || return 1
+  openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkhost "$1" 2>/dev/null | grep -q 'does match' || return 1
+  openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -issuer 2>/dev/null | grep -q "Let's Encrypt" || return 1
+  openssl x509 -in "$DOMAIN_CERT_DIR/fullchain.pem" -noout -checkend 86400 >/dev/null 2>&1
+}
+
+# Сертификат своего домена через acme.sh. Как и при установке: если порт 80 уже отвечает
+# сайтом-заглушкой, проверка идёт через webroot; иначе пробуем standalone.
+issue_self_cert() { # домен
+  local domain=$1 acme=/root/.acme.sh/acme.sh webroot=/var/www/kit status opened=no
+  self_cert_valid "$domain" && return 0
+  [[ -x $acme ]] || { warn "Не нашёл acme.sh: не могу выпустить сертификат для $domain."; return 1; }
+  install -d -m 755 "$webroot/.well-known/acme-challenge"
+  local -a method=()
+  if kit_nginx_listens 80; then
+    method=(--webroot "$webroot")
+  else
+    ss -H -ltn "sport = :80" 2>/dev/null | grep -q . && { warn "Порт 80/tcp занят чужой программой: Let's Encrypt не сможет проверить домен $domain."; return 1; }
+    method=(--standalone --httpport 80)
+  fi
+  # Не меняем уже существующее правило, даже если доступ ограничен по адресу.
+  if command -v ufw >/dev/null && status=$(LC_ALL=C ufw status 2>/dev/null) &&
+      grep -q '^Status: active' <<<"$status" && ! grep -Eq '^80(/tcp)?[[:space:]]' <<<"$status"; then
+    ufw allow 80/tcp >/dev/null 2>&1 || { warn "Не удалось открыть 80/tcp для проверки домена."; return 1; }
+    opened=yes
+  fi
+  if install_self_cert "$domain" "$acme" "${method[@]}"; then return 0; fi
+  if [[ $opened == yes ]]; then
+    ufw delete allow 80/tcp >/dev/null 2>&1 || warn "Не удалось убрать добавленное правило UFW для 80/tcp. Проверьте ufw status."
+  fi
+  return 1
+}
+
+install_self_cert() { # домен, путь к acme.sh, аргументы проверки
+  local domain=$1 acme=$2 log=/var/log/kit-domain-cert.log rc=0 try
+  shift 2
+  local -a force=()
+  say "Получаю сертификат Let's Encrypt для ${B}$domain${N}"
+  install -m 600 /dev/null "$log" || return 1
+  spin_start "Жду ответа Let's Encrypt"
+  for try in 1 2 3; do
+    rc=0
+    "$acme" --issue -d "$domain" "$@" --server letsencrypt --keylength ec-384 "${force[@]}" >>"$log" 2>&1 || rc=$?
+    [[ $rc == 0 || $rc == 2 ]] && break
+    force=(--force)
+    sleep 10
+  done
+  spin_stop
+  # 2 – сертификат уже свежий, выпускать заново не нужно.
+  [[ $rc == 0 || $rc == 2 ]] || { warn "Let's Encrypt не выдал сертификат для $domain. Проверьте A-запись, порт 80 и лог: $log"; return 1; }
+  install -d -m 700 "$DOMAIN_CERT_DIR" || return 1
+  (umask 077; "$acme" --install-cert -d "$domain" --ecc --fullchain-file "$DOMAIN_CERT_DIR/fullchain.pem" \
+    --key-file "$DOMAIN_CERT_DIR/privkey.pem" --reloadcmd "systemctl reload nginx >/dev/null 2>&1 || true" >>"$log" 2>&1) \
+    || { warn "Не удалось сохранить сертификат для $domain. Лог: $log"; return 1; }
+  chmod 600 "$DOMAIN_CERT_DIR/privkey.pem" && chmod 644 "$DOMAIN_CERT_DIR/fullchain.pem"
+}
+
+# Домен из существующего self-steal блока nginx (пусто, если блока нет).
+selfsteal_domain_in_nginx() { # конфиг
+  python3 - "$1" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+
+def match_brace(t, start):
+    depth = 0
+    for j in range(start, len(t)):
+        if t[j] == "{":
+            depth += 1
+        elif t[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+i = 0
+while True:
+    m = re.search(r"^server\s*\{", text[i:], re.M)
+    if not m:
+        break
+    a = i + m.start()
+    b = match_brace(text, a)
+    if b < 0:
+        break
+    body = text[a:b]
+    if re.search(r"(?m)^\s*listen\s+127\.0\.0\.1:10447(?:\s|;)", body):
+        name = re.search(r"(?m)^\s*server_name\s+(\S+);", body)
+        if name:
+            print(name.group(1))
+        break
+    i = b
+PY
+}
+
+# Проверки перед self-steal: они не меняют конфиг и нужны до правок панели.
+selfsteal_preflight() { # домен
+  local domain=$1 conf=${PANEL_CONF:-/etc/nginx/conf.d/kit.conf} existing
+  [[ -f $conf ]] || die "Нет $conf: сервер не в режиме «всё на 443» – свой домен настроить нельзя."
+  if ss -H -ltn "sport = :$SELFWEB_PORT" 2>/dev/null | grep -q . && ! kit_nginx_listens "$SELFWEB_PORT"; then
+    die "Порт 127.0.0.1:$SELFWEB_PORT занят другой программой – self-steal для $domain настроить нельзя."
+  fi
+  existing=$(selfsteal_domain_in_nginx "$conf")
+  [[ -z $existing || $existing == "$domain" ]] || die "В nginx уже настроен self-steal для $existing. Смену одного своего домена на другой делайте вручную или переустановкой с --domain."
+}
+
+# Добавляет локальный HTTPS-сайт своего домена, куда REALITY отправляет чужих гостей.
+# Если блок для этого домена уже есть, ничего не меняет; чужой домен не переписывает,
+# чтобы не сломать панель и подписку, которые могут быть открыты через него.
+selfsteal_nginx() { # домен
+  local domain=$1 conf=${PANEL_CONF:-/etc/nginx/conf.d/kit.conf} existing ngx_ver h2=http2 h2on="" bak
+  selfsteal_preflight "$domain"
+  existing=$(selfsteal_domain_in_nginx "$conf")
+  if [[ -n $existing ]]; then
+    kit_nginx_ready "$SELFWEB_PORT" && return 0
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 && kit_nginx_ready "$SELFWEB_PORT" && return 0
+    die "Self-steal блок для $domain в nginx есть, но 127.0.0.1:$SELFWEB_PORT не слушает."
+  fi
+  ngx_ver=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')
+  if [[ -n $ngx_ver && $(printf '%s\n1.25.1\n' "$ngx_ver" | sort -V | head -1) == 1.25.1 ]]; then
+    h2=""; h2on=$'\n    http2 on;'
+  fi
+  bak=$(mktemp)
+  cp -p "$conf" "$bak"
+  cat >>"$conf" <<NGX
+
+# Свой домен (self-steal): сюда REALITY отправляет всех, кто не подключается как клиент.
+# Только заглушка, без панели и подписки; порт слушает localhost.
+server {
+    listen 127.0.0.1:$SELFWEB_PORT ssl${h2:+ $h2};
+    server_name $domain;${h2on}
+    ssl_certificate $DOMAIN_CERT_DIR/fullchain.pem;
+    ssl_certificate_key $DOMAIN_CERT_DIR/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    access_log off;
+    location / {
+        root /var/www/kit;
+        index index.html;
+    }
+}
+NGX
+  if ! nginx -t >/dev/null 2>&1 || ! systemctl reload nginx || ! kit_nginx_ready "$SELFWEB_PORT"; then
+    cat "$bak" >"$conf"; rm -f "$bak"
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+    die "nginx не принял self-steal блок для $domain – конфиг возвращён как был."
+  fi
+  rm -f "$bak"
+  say "Self-steal для ${B}$domain${N} включён на 127.0.0.1:$SELFWEB_PORT"
+}
+
+# Перед тем как записать target=127.0.0.1:10447, этот порт должен реально отвечать
+# HTTPS с сертификатом домена. Иначе получим другой обрыв вместо петли.
+selfsteal_prepare() { # домен
+  local domain=$1 conf=${PANEL_CONF:-/etc/nginx/conf.d/kit.conf}
+  [[ $domain =~ $SNI_RE ]] || die "Нужно имя домена, например vpn.example.com."
+  [[ ${SINGLE:-no} == yes && -f $conf ]] || die "Домен $domain указывает на этот сервер: как чужой сайт использовать его нельзя (это петля REALITY). Свой домен поддерживается только в режиме «всё на 443»."
+  issue_self_cert "$domain" || die "Без сертификата для $domain self-steal не включаю."
+  selfsteal_nginx "$domain"
+}
+
+# Убирает self-steal блок домена, если он был добавлен неудавшейся сменой сайта.
+selfsteal_remove_nginx() { # домен
+  local domain=$1 conf=${PANEL_CONF:-/etc/nginx/conf.d/kit.conf} tmp bak
+  [[ -f $conf ]] || return 0
+  tmp=$(mktemp)
+  python3 - "$conf" "$domain" >"$tmp" <<'PY' || { rm -f "$tmp"; return 1; }
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+domain = sys.argv[2]
+
+def match_brace(t, start):
+    depth = 0
+    for j in range(start, len(t)):
+        if t[j] == "{":
+            depth += 1
+        elif t[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+out = text
+i = 0
+while True:
+    m = re.search(r"^server\s*\{", text[i:], re.M)
+    if not m:
+        break
+    a = i + m.start()
+    b = match_brace(text, a)
+    if b < 0:
+        break
+    body = text[a:b]
+    name = re.search(r"(?m)^\s*server_name\s+(\S+);", body)
+    if name and name.group(1) == domain and re.search(r"(?m)^\s*listen\s+127\.0\.0\.1:10447(?:\s|;)", body):
+        out = text[:a] + text[b:]
+        break
+    i = b
+sys.stdout.write(out)
+PY
+  if cmp -s "$tmp" "$conf"; then rm -f "$tmp"; return 0; fi
+  bak=$(mktemp); cp -p "$conf" "$bak"
+  cat "$tmp" >"$conf"; rm -f "$tmp"
+  if nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1; then rm -f "$bak"; return 0; fi
+  cat "$bak" >"$conf"; rm -f "$bak"
+  nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+  return 1
+}
+
 # Подключения, у которых есть сайт маскировки: id, вид (reality, mtproto, self – свой домен), название, сайт.
 sni_targets() {
   inbounds_list | jq -r '.[] | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
@@ -2075,11 +2372,13 @@ sni_targets() {
       else empty end | @tsv'
 }
 
-sni_body() { # id вид новый-сайт [льготные имена, JSON-массив] → тело для inbounds/update
-  inbounds_list | jq -c --argjson id "$1" --arg k "$2" --arg n "$3" --argjson g "${4:-[]}" '.[] | select(.id == $id)
+sni_body() { # id вид новый-сайт [льготные имена, JSON-массив] [target] → тело для inbounds/update
+  local target=${5:-}
+  [[ -n $target ]] || target="$3:443"
+  inbounds_list | jq -c --argjson id "$1" --arg k "$2" --arg n "$3" --argjson g "${4:-[]}" --arg t "$target" '.[] | select(.id == $id)
     | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
     | (.settings | if type == "string" then (try fromjson catch {}) else . end) as $c
-    | (if $k == "reality" then ($s | .realitySettings.serverNames = ([$n] + ($g - [$n])) | .realitySettings.target = ($n + ":443")) else $s end) as $s2
+    | (if $k == "reality" then ($s | .realitySettings.serverNames = ([$n] + ($g - [$n])) | .realitySettings.target = $t) else $s end) as $s2
     | (if $k == "mtproto" then ($c | .fakeTlsDomain = $n) else $c end) as $c2
     | {id, remark, enable, listen, port, protocol, expiryTime, total, settings: ($c2 | tojson), streamSettings: ($s2 | tojson),
        sniffing: (.sniffing | if type == "string" then . else tojson end)}'
@@ -2163,14 +2462,15 @@ grace_links() {
 # Убирает льготные имена с истёкшим сроком (all – все сразу): из подключений, затем из карты nginx (nginx -t, откат при ошибке).
 grace_cleanup() { # [all]
   [[ -f $SNI_GRACE ]] || return 0
-  local now rows keep id kind remark sni ids="" prim="" d conf=/etc/nginx/kit-stream.conf cbak gone_names
+  local now rows keep id kind remark sni ids="" prim="" d conf=/etc/nginx/kit-stream.conf cbak gone_names targets
   local -a pids=() pnames=() ngx=()
   now=$(date +%s); [[ ${1:-} != all ]] || now=999999999999
   rows=$(grace_rows)
+  targets=$(sni_targets) || { warn "Не удалось прочитать подключения. Прежние имена сохранены."; return 1; }
   while IFS=$'\t' read -r id kind remark sni; do
-    [[ $kind == reality && $id =~ ^[0-9]+$ ]] && ids+="$id "
+    [[ ( $kind == reality || $kind == self ) && $id =~ ^[0-9]+$ ]] && ids+="$id "
     [[ -z $sni ]] || prim+="$sni "
-  done < <(sni_targets)
+  done <<<"$targets"
   keep=$(grace_merge "$now" "$ids" "$prim" <<<"$rows")
   # Что уходит: по подключениям (для serverNames) и именами (для карты nginx).
   for id in $ids; do
@@ -2212,9 +2512,14 @@ grace_cleanup() { # [all]
 }
 
 check_grace() {
-  local name id until
+  local name id until now
+  now=$(date +%s)
   while IFS=$'\t' read -r name id until; do
-    c_info "прежнее имя сайта $name ещё работает до $(date -d "@$until" '+%d.%m %H:%M' 2>/dev/null || echo "$until") (после kit → Протоколы, порты и маскировка → Сменить сайт маскировки, потом уберу сам; сейчас: kit → Протоколы, порты и маскировка → Убрать прежние имена сайта)"
+    if ((until <= now)); then
+      c_warn "срок прежнего имени сайта $name истёк: ночное обновление уберёт его само, сейчас – kit → Протоколы, порты и маскировка → Убрать прежние имена сайта"
+    else
+      c_info "прежнее имя сайта $name ещё работает до $(date -d "@$until" '+%d.%m %H:%M' 2>/dev/null || echo "$until") (после kit → Протоколы, порты и маскировка → Сменить сайт маскировки, потом уберу сам; сейчас: kit → Протоколы, порты и маскировка → Убрать прежние имена сайта)"
+    fi
   done < <(grace_rows | sort -t$'\t' -k1,1 -u)
 }
 
@@ -2280,15 +2585,27 @@ sni_rotate() { # [--nearby] [--dead] [--dry-run] [сайт]
     esac
     shift
   done
-  local -a ids=() kinds=() remarks=() olds=() news=() pool=()
+  local -a ids=() kinds=() remarks=() olds=() news=() targets=() oldtargets=() pool=()
   local id kind remark sni until
+  local -A oldtargetmap=() listenmap=() netmap=()
+  local rid rt rl rn
+  while IFS=$'\t' read -r rid rt rl rn; do
+    oldtargetmap[$rid]=$rt; listenmap[$rid]=$rl; netmap[$rid]=$rn
+  done < <(inbounds_list | jq -r '.[] | select(.protocol == "vless")
+    | (.streamSettings | if type == "string" then (try fromjson catch {}) else . end) as $s
+    | [(.id | tostring), ($s.realitySettings.target // ""), (.listen // ""), ($s.network // "")] | @tsv' 2>/dev/null || true)
   # Занятые имена и чьи они: сайты всех подключений (и свой домен REALITY), льготные имена, строки карты nginx.
   # Новое имя не должно совпасть ни с одним: дубль ключа nginx не примет, а общий ключ увёл бы чужое подключение.
   local -A owner=() graceid=()
   while IFS=$'\t' read -r id kind remark sni; do
     [[ -n $sni ]] || continue
     [[ $kind == self ]] && owner[$sni]=${owner[$sni]:-"$remark (свой домен)"}
-    [[ $kind == self ]] && continue
+    # Готовый self-steal обычно не трогаем. Но если пользователь явно повторил тот же домен,
+    # даём пройти дальше: так чинятся отсутствующий сертификат или выпавший блок nginx.
+    if [[ $kind == self ]]; then
+      [[ -n $site && $sni == "$site" ]] || continue
+      kind=reality
+    fi
     owner[$sni]=${owner[$sni]:-$remark}
     ids+=("$id"); kinds+=("$kind"); remarks+=("$remark"); olds+=("$sni")
   done < <(sni_targets)
@@ -2316,17 +2633,42 @@ sni_rotate() { # [--nearby] [--dead] [--dry-run] [сайт]
       return 0
     fi
   fi
-  sni_taken() { # имя индекс-подключения → 0, если имя занято (своё льготное имя подключения – свободно)
+  # Свой домен прежде всего принадлежит основному TCP-REALITY за nginx на 443/tcp.
+  # XHTTP и прямой REALITY-2 берём только если такого подключения нет.
+  local front_reality=no fri
+  for fri in "${!ids[@]}"; do
+    [[ ${kinds[$fri]} == reality && ${listenmap[${ids[$fri]}]:-} == 127.0.0.1 && ${netmap[${ids[$fri]}]:-} == tcp ]] && front_reality=yes
+  done
+  sni_taken() { # имя индекс-подключения → 0, если имя занято (своё нынешнее или льготное имя – свободно)
     local a
     for a in "${news[@]}"; do [[ $a == "$1" ]] && return 0; done
+    [[ $1 == "${olds[$2]}" ]] && return 1
     [[ -n ${owner[$1]:-} ]] || return 1
     [[ ${graceid[$1]:-} != "${ids[$2]}" ]]
   }
   if [[ -n $site ]] && sni_taken "$site" 0; then
-    if [[ ${owner[$site]} == *"(свой домен)" ]]; then
-      die "Это имя уже использует ${owner[$site]}. XHTTP и MTProto нужны отдельные сайты: оставьте автоподбор (kit → Протоколы, порты и маскировка → Сменить сайт маскировки) или укажите другой."
+    # Имя может быть свободно не для первого подключения, а для того, которое уже его использует
+    # (порядок подключений в базе не гарантирован). Для него это повторное применение/починка.
+    local free_for=no oi
+    for oi in "${!ids[@]}"; do
+      if ! sni_taken "$site" "$oi"; then free_for=yes; break; fi
+    done
+    if [[ $free_for != yes ]]; then
+      if [[ ${owner[$site]} == *"(свой домен)" ]]; then
+        die "Это имя уже использует ${owner[$site]}. XHTTP и MTProto нужны отдельные сайты: оставьте автоподбор (kit → Протоколы, порты и маскировка → Сменить сайт маскировки) или укажите другой."
+      fi
+      die "Это имя уже использует ${owner[$site]}. Каждому подключению нужен отдельный сайт: оставьте автоподбор (kit → Протоколы, порты и маскировка → Сменить сайт маскировки) или укажите другой."
     fi
-    die "Это имя уже использует ${owner[$site]}. Каждому подключению нужен отдельный сайт: оставьте автоподбор (kit → Протоколы, порты и маскировка → Сменить сайт маскировки) или укажите другой."
+  fi
+
+  local explicit_self=no si
+  if [[ -n $site ]] && site_points_here "$site"; then explicit_self=yes; fi
+  # Если этот сайт уже работает как self-steal, он остаётся своим доменом даже при временном сбое DNS.
+  for si in "${!ids[@]}"; do
+    [[ -n $site && ${olds[$si]} == "$site" && ${oldtargetmap[${ids[$si]}]:-} == 127.0.0.1:* ]] && explicit_self=yes
+  done
+  if [[ $explicit_self == yes && ${SINGLE:-no} != yes ]]; then
+    die "Домен $site указывает на этот сервер: как чужой сайт использовать его нельзя (это петля REALITY). Свой домен поддерживается только в режиме «всё на 443»."
   fi
 
   [[ -z $site ]] || { pool+=("$site"); }
@@ -2350,15 +2692,59 @@ sni_rotate() { # [--nearby] [--dead] [--dry-run] [сайт]
   for i in "${!ids[@]}"; do
     for c in "${pool[@]}"; do
       ! sni_taken "$c" "$i" || continue
+      # Свой домен имеет смысл только у REALITY-подключений: MTProto не использует REALITY fallback.
+      # Если есть основной TCP-REALITY за nginx, XHTTP и прямой REALITY-2 пропускаем.
+      [[ $explicit_self == yes && $c == "$site" && ${kinds[$i]} != reality ]] && continue
+      [[ $explicit_self == yes && $c == "$site" && $front_reality == yes ]] && \
+        [[ ${listenmap[${ids[$i]}]:-} != 127.0.0.1 || ${netmap[${ids[$i]}]:-} != tcp ]] && continue
+      # Свой домен проверять как чужой сайт нельзя: при уже сломанной петле он как раз не отвечает.
+      # Его настоящая проверка – выпуск сертификата и nginx -t в selfsteal_prepare.
+      if [[ $explicit_self == yes && $c == "$site" ]]; then news+=("$c"); break; fi
       if sni_alive "$c"; then news+=("$c"); break; fi
       [[ $c == "$site" ]] && die "$c не отвечает по TLS 1.3 + HTTP/2 – REALITY с ним работать не будет."
     done
     [[ -n ${news[$i]:-} ]] || die "Не нашёл свободный сайт для ${remarks[$i]}: все из списка заняты или не отвечают по TLS 1.3 + HTTP/2. Укажите свой: kit → Протоколы, порты и маскировка → Сменить сайт маскировки"
   done
 
+  if [[ $explicit_self == yes ]]; then
+    local explicit_used=no
+    for i in "${!ids[@]}"; do
+      [[ ${kinds[$i]} == reality && ${news[$i]} == "$site" ]] && explicit_used=yes
+    done
+    [[ $explicit_used == yes ]] || die "Домен $site можно использовать только у свободного REALITY/XHTTP подключения; сейчас он занят (${owner[$site]:-другая строка карты nginx}). Сначала освободите имя или выберите другой домен."
+  fi
+
+  # Если выбранное имя указывает на этот сервер, это не чужой сайт маскировки, а свой домен.
+  # Для REALITY он обязан вести на локальный self-steal: обычный target домен:443 замкнёт петлю через nginx.
+  local selfdomain="" looprepair=no isself
+  for i in "${!ids[@]}"; do
+    if [[ ${kinds[$i]} == reality ]]; then oldtargets[$i]=${oldtargetmap[${ids[$i]}]:-}; fi
+    isself=no
+    site_points_here "${news[$i]}" && isself=yes
+    [[ ${news[$i]} == "${olds[$i]}" && ${oldtargets[$i]:-} == 127.0.0.1:* ]] && isself=yes
+    if [[ ${kinds[$i]} == reality && $isself == yes ]]; then
+      targets[$i]=$SELFWEB_TARGET
+      [[ ${listenmap[${ids[$i]}]:-} == 127.0.0.1 ]] && target_points_here "${oldtargets[$i]}" && looprepair=yes
+      if [[ -z $selfdomain ]]; then
+        selfdomain=${news[$i]}
+      elif [[ $selfdomain != "${news[$i]}" ]]; then
+        die "kit поддерживает один свой домен для self-steal, а выбраны два: $selfdomain и ${news[$i]}. Оставьте один."
+      fi
+    else
+      targets[$i]="${news[$i]}:443"
+    fi
+  done
+  if [[ -n $selfdomain && ${SINGLE:-no} != yes ]]; then
+    die "Домен $selfdomain указывает на этот сервер: как чужой сайт использовать его нельзя (это петля REALITY). Свой домен поддерживается только в режиме «всё на 443»."
+  fi
+
   echo "${B}Было → станет:${N}"
   for i in "${!ids[@]}"; do
-    printf '  %-10s %-28s → %s%s\n' "${remarks[$i]}" "${olds[$i]}" "${news[$i]}" "$(same_net "${news[$i]}" && echo '  (из подсети сервера)')"
+    if [[ ${targets[$i]} == "$SELFWEB_TARGET" ]]; then
+      printf '  %-10s %-28s → %s  (свой домен, self-steal)\n' "${remarks[$i]}" "${olds[$i]}" "${news[$i]}"
+    else
+      printf '  %-10s %-28s → %s%s\n' "${remarks[$i]}" "${olds[$i]}" "${news[$i]}" "$(same_net "${news[$i]}" && echo '  (из подсети сервера)')"
+    fi
   done
   for i in "${!ids[@]}"; do
     if [[ ${news[$i]} =~ $SNI_BRAND_RE ]] && ! same_net "${news[$i]}"; then
@@ -2372,8 +2758,21 @@ sni_rotate() { # [--nearby] [--dead] [--dry-run] [сайт]
     [[ ! $REPLY =~ ^[nNнН]$ ]] || { echo "Отменено."; return 0; }
   fi
 
+  local selfsteal_before="" selfsteal_new=no
+  if [[ -n $selfdomain ]]; then
+    selfsteal_preflight "$selfdomain"
+    selfsteal_before=$(selfsteal_domain_in_nginx "${PANEL_CONF:-/etc/nginx/conf.d/kit.conf}" 2>/dev/null || true)
+  fi
+
+  # Сертификат – самая долгая и самая часто падающая часть. Если петли ещё нет,
+  # получаем его до любых правок: при отказе Let's Encrypt конфигурация останется нетронутой.
+  # При уже работающей петле сначала меняем target и перезапускаем ядро – иначе проверке домена может не хватить соединений.
+  if [[ -n $selfdomain && $looprepair == no ]] && ! issue_self_cert "$selfdomain"; then
+    die "Не удалось получить сертификат для $selfdomain. Подключения панели не менялись."
+  fi
+
   # Заодно убираем прежние имена, у которых закончился льготный срок.
-  (grace_cleanup) || true
+  (grace_cleanup) || die "Не удалось сверить прежние имена. Смена сайта остановлена."
   local bak
   bak=/root/x-ui-before-sni-$(date +%Y%m%d-%H%M%S).db
   install -m 600 /dev/null "$bak"
@@ -2395,25 +2794,45 @@ PY
   for i in "${!ids[@]}"; do
     [[ ${kinds[$i]} == reality ]] || continue
     rids+="${ids[$i]} "
-    [[ ${olds[$i]} =~ $SNI_RE ]] && gadd+="${olds[$i]}"$'\t'"${ids[$i]}"$'\t'"$((now + SNI_GRACE_DAYS * 86400))"$'\n'
+    [[ ${olds[$i]} =~ $SNI_RE && ${olds[$i]} != "${news[$i]}" ]] && gadd+="${olds[$i]}"$'\t'"${ids[$i]}"$'\t'"$((now + SNI_GRACE_DAYS * 86400))"$'\n'
   done
-  ga=$(printf '%s\n%s' "$gb" "$gadd" | grace_merge "$now" "$rids" "${news[*]}")
+  # При частичной смене (--dead или пропуск self-steal) сохраняем сроки остальных подключений.
+  local grace_ids
+  grace_ids=$(awk -F'\t' 'NF == 3 {print $2}' <<<"$gb" | paste -sd ' ' -)
+  ga=$(printf '%s\n%s' "$gb" "$gadd" | grace_merge "$now" "$rids $grace_ids" "${news[*]}")
 
   local -a done_i=()
   sni_revert() {
-    local j
+    local j ot
     warn "Возвращаю прежние сайты."
     for j in "${done_i[@]}"; do
-      (api POST "inbounds/update/${ids[$j]}" "$(sni_body "${ids[$j]}" "${kinds[$j]}" "${olds[$j]}" "$(grace_json "${ids[$j]}" <<<"$gb")")" >/dev/null) 2>/dev/null || warn "Не удалось вернуть ${remarks[$j]}: восстановите из $bak"
+      ot=${oldtargets[$j]:-}
+      # Если до правки target уже замыкался на этот сервер, возвращать его нельзя:
+      # это снова запустит петлю. Клиенты REALITY работают и с локальным target,
+      # а self-steal можно докинуть повторным запуском после исправления DNS/80 порта.
+      if [[ ${targets[$j]:-} == "$SELFWEB_TARGET" && ${listenmap[${ids[$j]}]:-} == 127.0.0.1 ]] && target_points_here "$ot"; then
+        warn "${remarks[$j]} обратно на петлю ($ot) не возвращаю: target остаётся $SELFWEB_TARGET."
+        continue
+      fi
+      [[ -n $ot ]] || ot="${olds[$j]}:443"
+      (api POST "inbounds/update/${ids[$j]}" "$(sni_body "${ids[$j]}" "${kinds[$j]}" "${olds[$j]}" "$(grace_json "${ids[$j]}" <<<"$gb")" "$ot")" >/dev/null) 2>/dev/null || warn "Не удалось вернуть ${remarks[$j]}: восстановите из $bak"
     done
   }
   local body
   for i in "${!ids[@]}"; do
-    body=$(sni_body "${ids[$i]}" "${kinds[$i]}" "${news[$i]}" "$(grace_json "${ids[$i]}" <<<"$ga")")
+    body=$(sni_body "${ids[$i]}" "${kinds[$i]}" "${news[$i]}" "$(grace_json "${ids[$i]}" <<<"$ga")" "${targets[$i]}")
     [[ -n $body ]] || { sni_revert; die "Не нашёл подключение ${remarks[$i]} в панели."; }
     if ! (api POST "inbounds/update/${ids[$i]}" "$body" >/dev/null); then sni_revert; die "Панель не приняла новый сайт для ${remarks[$i]}. Ничего не изменилось."; fi
     done_i+=("$i")
   done
+  # Если чиним уже работающую петлю, одной правки target мало: старые зацикленные соединения
+  # могут остаться открытыми. Перезапуск ядра их закрывает, только после этого Let's Encrypt
+  # и nginx снова получают ресурсы.
+  if [[ $looprepair == yes ]]; then
+    say "Перезапускаю ядро Xray, чтобы разорвать уже открытую петлю."
+    xray_restart_core
+  fi
+
   # MTProto: секреты клиентов – под новый сайт, иначе Telegram придёт со старым именем и попадёт на заглушку.
   local mt_changed=no MT_QUIET=yes
   for i in "${!ids[@]}"; do [[ ${kinds[$i]} == mtproto ]] && mt_changed=yes; done
@@ -2421,6 +2840,16 @@ PY
     sni_revert; (mt_rekey) >/dev/null 2>&1 || true
     die "Панель не приняла новые секреты MTProto. Всё возвращено как было."
   fi
+
+  # Свой домен: только после того, как панель приняла новые настройки, включаем его локальный сайт.
+  if [[ -n $selfdomain ]] && ! (selfsteal_prepare "$selfdomain"); then
+    sni_revert; (mt_rekey) >/dev/null 2>&1 || true
+    if [[ $looprepair == yes ]]; then
+      die "Не удалось подготовить сертификат и self-steal для $selfdomain. Target REALITY на петлю не возвращал: он остался $SELFWEB_TARGET, легитимные клиенты продолжат работать. Исправьте DNS/порт 80 и повторите смену сайта."
+    fi
+    die "Не удалось подготовить сертификат и self-steal для $selfdomain. Настройки панели возвращены."
+  fi
+  [[ -z $selfdomain || -n $selfsteal_before ]] || selfsteal_new=yes
 
   # Режим «всё на 443»: nginx различает подключения по имени сайта, обновляем его таблицу.
   local conf=/etc/nginx/kit-stream.conf
@@ -2433,6 +2862,8 @@ PY
       awk '{print} /^stream \{/ && !d {print "    map_hash_bucket_size 512;"; d=1}' "$tmp" >"$tmp.n" && mv "$tmp.n" "$tmp"
     fi
     for i in "${!ids[@]}"; do
+      # Имя не менялось (например, чиним только target своего домена): строку карты трогать не нужно.
+      [[ ${olds[$i]} == "${news[$i]}" ]] && continue
       # Новое имя уже есть в карте (осталось от прошлых правок или льготное)? Убираем его строку: дубль ключа nginx не примет.
       # REALITY и XHTTP: строка прежнего имени остаётся рядом с новой (льготный срок, тот же порт); MTProto – без неё.
       # Прежнее имя у двух подключений сразу: его строку уже обработали, вторую не трогаем.
@@ -2451,9 +2882,14 @@ PY
     local why=""
     if ! why=$(nginx -t 2>&1) || ! why=$(systemctl reload nginx 2>&1); then
       cat "$cbak" >"$conf"; rm -f "$cbak"
-      sni_revert; (mt_rekey) >/dev/null 2>&1 || true; nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+      sni_revert; (mt_rekey) >/dev/null 2>&1 || true
+      [[ $selfsteal_new != yes ]] || selfsteal_remove_nginx "$selfdomain" || warn "Self-steal блок для $selfdomain остался в nginx: удалите его в ${PANEL_CONF:-/etc/nginx/conf.d/kit.conf}, если домен передумали использовать."
+      nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
       # Причина – последние две строки ответа nginx (только печатные знаки): видно, дубль имени это или что-то другое.
       warn "Ответ nginx: $(tail -n 2 <<<"$why" | tr -cd '[:print:]\n' | tr '\n' ' ' | cut -c1-300)"
+      if [[ $looprepair == yes ]]; then
+        die "nginx не принял новые имена. Target REALITY на петлю не возвращал: он остался $SELFWEB_TARGET. Исправьте причину выше и повторите смену сайта."
+      fi
       die "nginx не принял новые имена. Всё возвращено как было."
     fi
     rm -f "$cbak"
@@ -3389,6 +3825,7 @@ net_toggle() { # on|off имя [-y]
       else die "$name – основной протокол. Выключить: kit → Протоколы, порты и маскировка → Выключить или включить протокол"; fi
     fi
     (api POST "inbounds/setEnable/$id" '{"enable":false}' >/dev/null) || die "Панель не приняла изменение. Ничего не изменилось."
+    if [[ $listen == 127.0.0.1 ]]; then (routes_sync --quiet) || warn "Проверьте карту nginx командой kit net routes sync."; fi
     if [[ $listen != 127.0.0.1 ]] && command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then port_ufw delete "$port" "$net"; fi
     if [[ $listen != 127.0.0.1 ]]; then say "$name выключен, порт $port/$net закрыт$(mh ". Вернуть: kit → Протоколы, порты и маскировка → Выключить или включить протокол")"; else say "$name выключен. Вернуть: kit → Протоколы, порты и маскировка → Выключить или включить протокол"; fi
     echo "Из подписки пропадёт при её обновлении в приложении."
@@ -3398,6 +3835,7 @@ net_toggle() { # on|off имя [-y]
     local before; before=$(inbounds_down)
     (api POST "inbounds/setEnable/$id" '{"enable":true}' >/dev/null) || die "Панель не приняла изменение. Ничего не изменилось."
     xray_heal "$before"
+    if [[ $listen == 127.0.0.1 ]]; then (routes_sync --quiet) || warn "Проверьте карту nginx командой kit net routes sync."; fi
     say "$name включён."
   fi
 }

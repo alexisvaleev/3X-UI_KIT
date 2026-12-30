@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.13.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-25).
 XUI_INSTALL_SHA256="e49438bffd86e2dce46ea61cb612e622fb9e109cdcfc46661b20f76d9eff4238"
-KIT_VERSION="1.9.0"
+KIT_VERSION="1.9.1"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -261,6 +261,14 @@ nearby_sites() {
 
 # Домен должен смотреть на этот сервер: иначе Let's Encrypt не выдаст сертификат,
 # а маскировка под чужой адрес ничего не даст.
+domain_points_here_q() { # домен, без предупреждений
+  local me=$HOST ips
+  [[ $me =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || me=$(public_ip)
+  [[ $me =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  ips=$(dns_a "$1")
+  [[ -n $ips ]] && grep -qx "$me" <<<"$ips"
+}
+
 domain_points_here() { # домен
   local me=$HOST ips
   [[ $me =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || me=$(public_ip)
@@ -377,6 +385,7 @@ choose_masking() {
       d=${REPLY,,}; d=${d//[[:space:]]/}
       [[ -n $d ]] || return 0
       if [[ ! $d =~ $re_host ]]; then warn "Нужно только имя, без https://. Пример: example.com"; continue; fi
+      if domain_points_here_q "$d"; then warn "$d указывает на этот сервер: выберите пункт 1 «Свой домен», иначе REALITY замкнётся сам на себя."; continue; fi
       if sni_ok "$d"; then SNI=$d; return 0; fi
       warn "$d не отвечает по TLS 1.3 и HTTP/2 – REALITY с ним работать не будет. Выберите другой."
     done
@@ -426,13 +435,15 @@ issue_domain_cert() {
   say "Получаю сертификат Let's Encrypt для ${B}$DOMAIN${N}"
   install -m 600 /dev/null "$log"
   # Сбои бывают временными (например, ошибка TLS при скачивании готового сертификата): до трёх попыток.
+  # acme.sh 3.1.8+ не принимает новые ec-256 без --force, поэтому выпускаем ec-384.
   local try
+  local -a force=()
   spin_start "Жду ответа Let's Encrypt"
   for try in 1 2 3; do
     rc=0
-    "$acme" --issue -d "$DOMAIN" "${method[@]}" --server letsencrypt --keylength ec-256 ${rc_force:-} >>"$log" 2>&1 || rc=$?
+    "$acme" --issue -d "$DOMAIN" "${method[@]}" --server letsencrypt --keylength ec-384 "${force[@]}" >>"$log" 2>&1 || rc=$?
     [[ $rc == 0 || $rc == 2 ]] && break
-    local rc_force="--force"
+    force=(--force)
     sleep 10
   done
   spin_stop
@@ -730,6 +741,11 @@ main() {
   if [[ $HOST =~ ^[0-9.]+$ ]] && ! ip -4 -o addr show 2>/dev/null | grep -qw "$HOST"; then
     later "Адрес $HOST не найден на сетевых интерфейсах сервера (бывает за NAT). Если ссылки не работают – запустите с --host и верным IP."
   fi
+  # Чужой сайт не может указывать на этот же сервер: fallback REALITY вернётся на публичный 443/tcp
+  # и замкнёт nginx → Xray → nginx. Такое имя надо задавать именно как свой домен.
+  if [[ -z $DOMAIN && -n $SNI ]] && domain_points_here_q "$SNI"; then
+    die "$SNI указывает на этот сервер: используйте --domain $SNI вместо --sni (иначе получится петля REALITY)."
+  fi
 
   # Протоколы: из флага --protocols, по вопросу пользователю или стандартный набор.
   if [[ $protos_given == no && $yes == no && -z $restore && -t 1 ]] && { : </dev/tty; } 2>/dev/null; then
@@ -803,7 +819,12 @@ main() {
     if [[ -z $SNI2 ]] && sni_ok "$s"; then SNI2=$s; continue; fi
     [[ -z $SNI3 && -n $SNI2 ]] && { SNI3=$s; break; }
   done
-  SNI2=${SNI2:-$SNI}; SNI3=${SNI3:-www.cloudflare.com}
+  if [[ -z $SNI3 ]]; then
+    for s in www.cloudflare.com "${pool2[@]}"; do
+      [[ $s != "${SNI,,}" && $s != "${SNI2,,}" ]] || continue
+      SNI3=$s; break
+    done
+  fi
 
   step "Пакеты"
   export DEBIAN_FRONTEND=noninteractive
@@ -901,6 +922,12 @@ main() {
     [[ -s /root/cert/ip/fullchain.pem ]] && how="освободите порт 80/tcp и запустите установщик ещё раз (без --panel-ssl none): сертификат Let's Encrypt от прошлого запуска на месте"
     [[ $multi == yes && $TRUSTED == yes ]] && how="запустите установщик ещё раз без --multi-port"
     die "Прошлый запуск собрал подключения для режима «всё на 443» (за nginx), а ему нужен доверенный сертификат: Let's Encrypt на IP или ваш. Дальше не ставлю – иначе на 443 никого, а подписка не откроется. Что сделать: $how. Или начать с чистого листа: x-ui uninstall, затем установщик заново."
+  fi
+  if [[ $SINGLE == yes && " ${PROTOS[*]} " == *" xhttp "* ]] &&
+      ! jq -e 'any(.[]; .remark == "XHTTP")' <<<"$EXISTING" >/dev/null; then
+    local primary
+    primary=$(jq -r '.[] | select(.remark == "REALITY") | (.streamSettings | if type == "string" then fromjson else . end).realitySettings.serverNames[0] // empty' <<<"$EXISTING")
+    check_xhttp_sni "${primary:-$SNI}" "$SNI2"
   fi
   if [[ -n $DOMAIN ]]; then
     [[ $SINGLE == yes ]] || die "Свой домен работает только в режиме «всё на 443», а эта установка уже работает с отдельными портами."
@@ -1315,6 +1342,10 @@ proto_reality2() {
     tcpSettings: {acceptProxyProtocol: false, header: {type: "none"}}}')
   port=$(free_port)
   add_inbound "REALITY-2" "$port" tcp vless "$settings" "$stream"
+}
+
+check_xhttp_sni() { # основной сайт, сайт XHTTP
+  [[ -n $2 && ${1,,} != "${2,,}" ]] || die "Для XHTTP на 443 нужен отдельный сайт. Повторите подбор или выберите установку без XHTTP."
 }
 
 proto_xhttp() {
@@ -1743,6 +1774,11 @@ setup_nginx() {
       elif $st.network == "grpc" then ["grpc", $st.grpcSettings.serviceName, .port]
       else empty end | @tsv' <<<"$list")
 
+  # Проверяем также существующие подключения и восстановленные копии.
+  if [[ -n $xhttp_sni ]]; then check_xhttp_sni "$reality_sni" "$xhttp_sni"; fi
+  if [[ -n $mt_sni && ( ${mt_sni,,} == "${reality_sni,,}" || ${mt_sni,,} == "${xhttp_sni,,}" ) ]]; then
+    die "Для MTProto на 443 нужен отдельный сайт. Исправьте повторяющееся имя $mt_sni в панели."
+  fi
   # Пути панели (из install-result.env, при --restore – из копии) и подписки попадают в конфиг nginx.
   [[ $XUI_WEB_BASE_PATH =~ ^/?[A-Za-z0-9_-]{1,64}/?$ && $SUB_PATH =~ ^/[A-Za-z0-9_-]{1,64}/$ ]] \
     || die "Странный путь панели или подписки ($XUI_ENV) – не собираю nginx."
@@ -1755,7 +1791,7 @@ setup_nginx() {
     echo "    map_hash_bucket_size 512;"
     echo "    map \$ssl_preread_server_name \$kit_upstream {"
     [[ -n $reality_sni ]] && echo "        $reality_sni 127.0.0.1:${INNER[reality]};"
-    [[ -n $xhttp_sni && $xhttp_sni != "$reality_sni" ]] && echo "        $xhttp_sni 127.0.0.1:${INNER[xhttp]};"
+    [[ -n $xhttp_sni ]] && echo "        $xhttp_sni 127.0.0.1:${INNER[xhttp]};"
     [[ -n $mt_sni ]] && echo "        $mt_sni 127.0.0.1:${INNER[mtproto]};"
     echo "        default 127.0.0.1:${INNER[web]};"
     echo "    }"
