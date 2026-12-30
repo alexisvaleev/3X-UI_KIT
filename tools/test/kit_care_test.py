@@ -250,8 +250,9 @@ touch existing credentials usr/local/x-ui/x-ui
 chmod +x usr/local/x-ui/x-ui
 die() { exit 1; }
 """
-        self.shell("", common + guard, ok=False)
-        self.shell("", common + "touch etc/kit/ip-pending\n" + guard + 'test "$resume_tls" = yes\n')
+        common += "resume() {\n" + guard + 'test "$resume_tls" = yes\n}\n'
+        self.shell("", common + "resume", ok=False)
+        self.shell("", common + "touch etc/kit/ip-pending\nresume")
         self.assertIn('if [[ -f $RESULT && $resume_tls == no ]]; then', INSTALL)
 
     def test_managed_renewal(self):
