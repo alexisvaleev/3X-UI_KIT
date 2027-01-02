@@ -14,7 +14,7 @@
 set -Eeuo pipefail
 export LC_ALL=C.UTF-8  # ширина колонок по символам, а не байтам
 
-KIT_VERSION="2.0.0"
+KIT_VERSION="2.0.1"
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/main"
 # Файлы новой версии берём из её тега, а не из меняющейся ветки main.
 kit_ref_raw() { echo "https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$1"; }
@@ -332,10 +332,11 @@ collect_links() {
     raw=""
     # Внутренняя подписка отвечает по http (всё на 443) или по https (свой порт с сертификатом).
     for scheme in http https; do
-      raw=$(curl -fsSk -m 10 -A "v2rayN/7" -H "Host: ${LINK_HOST:-$HOST}" "$scheme://127.0.0.1:$SUB_INTERNAL$SUB_PATH$sid$suffix" 2>/dev/null) && [[ -n $raw ]] && break
+      # Для v2rayN панель может выбрать JSON, здесь нужен список ссылок.
+      raw=$(curl -fsSk -m 10 -A "3X-UI-KIT/links" -H "Host: ${LINK_HOST:-$HOST}" "$scheme://127.0.0.1:$SUB_INTERNAL$SUB_PATH$sid$suffix" 2>/dev/null) && [[ -n $raw ]] && break
       raw=""
     done
-    grep -q '://' <<<"$raw" || raw=$(base64 -d <<<"$raw" 2>/dev/null || true)
+    if [[ $raw != *://* ]]; then raw=$(base64 -d <<<"$raw" 2>/dev/null) || continue; fi
     out+=$(grep -E "$filter" <<<"$raw" || true)$'\n'
   done
   # Порт попадает в выражение sed – только если это число.
@@ -1325,16 +1326,73 @@ check_exposure() {
   ((bad)) || c_ok "файлы с паролями и ключами доступны только root"
 }
 
-# Ответ подписки похож на подписку: для Clash есть proxies, для остальных – ссылки (текстом или в base64).
+# Печатает только формат или причину ошибки, без адресов и ключей из подписки.
 sub_body_ok() { # файл приложение
-  case $2 in
-    clash*) grep -q '^proxies:' "$1" ;;
-    *) grep -q '://' "$1" || base64 -d "$1" 2>/dev/null | grep -q '://' ;;
-  esac
+  python3 - "$1" "$2" <<'PY'
+import base64, json, re, sys
+
+def result(label, ok=False):
+    print(label)
+    sys.exit(0 if ok else 1)
+
+def proxy(out):
+    if not isinstance(out, dict):
+        return False
+    settings = out.get("settings")
+    if not isinstance(settings, dict):
+        return False
+    if out.get("protocol") == "wireguard":
+        peers = settings.get("peers")
+        return isinstance(peers, list) and any(isinstance(p, dict) and p.get("endpoint") for p in peers)
+    if out.get("protocol") not in ("vless", "vmess", "trojan", "shadowsocks", "hysteria", "hysteria2", "tuic"):
+        return False
+    # Новые версии Xray используют плоские settings, старые – vnext или servers.
+    endpoints = [settings]
+    for key in ("vnext", "servers"):
+        if isinstance(settings.get(key), list):
+            endpoints.extend(settings[key])
+    return any(isinstance(e, dict) and isinstance(e.get("address"), str) and e["address"].strip()
+               and type(e.get("port")) is int and 0 < e["port"] <= 65535 for e in endpoints)
+
+with open(sys.argv[1], "rb") as f:
+    body = f.read().strip()
+if not body:
+    result("пустой ответ")
+if body.startswith(b"<"):
+    result("HTML вместо подписки")
+if sys.argv[2].startswith("clash"):
+    if re.search(rb"^proxies:", body, re.M):
+        result("Clash", True)
+    result("нет списка proxies")
+
+# JSON бывает и с Content-Type text/plain. URL в настройках DNS не доказывает наличие подключения.
+if body.startswith((b"{", b"[")):
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        result("повреждённый JSON")
+    for cfg in data if isinstance(data, list) else [data]:
+        outs = cfg.get("outbounds") if isinstance(cfg, dict) else None
+        if isinstance(outs, list) and any(map(proxy, outs)):
+            result("Xray JSON", True)
+    result("JSON без подключений Xray")
+
+links = re.compile(rb"^(?:vless|vmess|trojan|ss|ssr|hysteria2?|hy2|tuic|wireguard|wg)://\S+", re.M | re.I)
+if links.search(body):
+    result("ссылки", True)
+try:
+    raw = b"".join(body.split())
+    decoded = base64.b64decode(raw + b"=" * (-len(raw) % 4), validate=True)
+except ValueError:
+    result("неизвестный формат подписки")
+if links.search(decoded):
+    result("ссылки Base64", True)
+result("Base64 без ссылок")
+PY
 }
 
 check_subscription() {
-  local cfg=/etc/kit-sub/config.json port path scheme=http sid ua code size body up sub_cert
+  local cfg=/etc/kit-sub/config.json port path scheme=http sid ua code size body up sub_cert detail
   [[ -f $cfg ]] || { c_info "подписка не установлена (режим без сертификата: используйте отдельные ссылки из /root/3x-ui.txt)"; return 0; }
   port=$(jq -r '.port' "$cfg"); path=$(jq -r '.path' "$cfg")
   # Частая поломка: команда «x-ui cert» или меню панели включает TLS у встроенной подписки 3X-UI,
@@ -1350,17 +1408,19 @@ check_subscription() {
   body=$(mktemp)
   for ua in "Happ/1.0" "HiddifyNext/2.0" "v2rayN/7.0" "clash-verge/v2"; do
     : >"$body"
-    code=$(curl -sgk -m 10 -A "$ua" -o "$body" -w '%{http_code}' "$scheme://127.0.0.1:$port$path$sid" 2>/dev/null || true)
+    code=$(curl -sgk -m 10 -A "$ua" -o "$body" -w '%{http_code}' "$scheme://127.0.0.1:$port$path$sid" 2>/dev/null) || code=""
     size=$(wc -c <"$body" | tr -d ' ')
-    if [[ $code == 200 && ${size:-0} -gt 0 ]] && sub_body_ok "$body" "$ua"; then c_ok "подписка отвечает для $ua ($size байт)"
-    elif [[ $code == 200 ]]; then c_bad svc:kit-sub "подписка для $ua: ответ 200, но в нём нет ссылок на подключения"
-    else c_bad svc:kit-sub "подписка для $ua: HTTP ${code:-нет ответа}"; fi
+    if [[ $code != 200 ]]; then c_bad svc:kit-sub "подписка для $ua: HTTP ${code:-ошибка запроса}"
+    elif detail=$(sub_body_ok "$body" "$ua"); then c_ok "подписка отвечает для $ua ($detail, $size байт)"
+    else c_bad svc:kit-sub "подписка для $ua: HTTP 200, ${detail:-ошибка проверки} ($size байт)"; fi
   done
   rm -f "$body"
   if [[ ${SINGLE:-no} == yes ]]; then
     body=$(mktemp)
-    code=$(curl -sk -m 10 -A "Happ/1.0" -o "$body" -w '%{http_code}' "https://127.0.0.1$path$sid" 2>/dev/null || true)
-    if [[ $code == 200 ]] && sub_body_ok "$body" "Happ/1.0"; then c_ok "подписка отвечает и через nginx (443)"; else c_bad svc:nginx "подписка через nginx: HTTP ${code:-нет ответа} или ответ без ссылок (ищите причину выше)"; fi
+    code=$(curl -sk -m 10 -A "Happ/1.0" -o "$body" -w '%{http_code}' "https://127.0.0.1$path$sid" 2>/dev/null) || code=""
+    if [[ $code != 200 ]]; then c_bad svc:nginx "подписка через nginx: HTTP ${code:-ошибка запроса}"
+    elif detail=$(sub_body_ok "$body" "Happ/1.0"); then c_ok "подписка отвечает и через nginx (443, $detail)"
+    else c_bad svc:nginx "подписка через nginx: HTTP 200, ${detail:-ошибка проверки}"; fi
     rm -f "$body"
   fi
 }
@@ -1370,7 +1430,7 @@ check_subscription() {
 # не переполнен ли conntrack, что пишет ядро Xray и живы ли панель и подписка.
 # Ничего не меняет, только читает.
 cmd_diag() { # [--out файл]
-  local out="" url i
+  local out="" url i detail
   while (($#)); do
     case $1 in
       --out) [[ -n ${2-} ]] || die "--out: нужен путь"; out=$2; shift 2 ;;
@@ -1435,9 +1495,11 @@ cmd_diag() { # [--out файл]
         body=$(mktemp)
         for i in "Happ/1.0" "HiddifyNext/2.0" "v2rayN/7.0" "clash-verge/v2"; do
           : >"$body"
-          code=$(curl -sgk -m 10 -A "$i" -o "$body" -w '%{http_code}' "$scheme://127.0.0.1:$port$path$sid" 2>/dev/null || true)
+          code=$(curl -sgk -m 10 -A "$i" -o "$body" -w '%{http_code}' "$scheme://127.0.0.1:$port$path$sid" 2>/dev/null) || code=""
           size=$(wc -c <"$body" | tr -d ' ')
-          printf '%-18s HTTP %s, %s байт\n' "$i" "${code:-—}" "${size:-0}"
+          detail=""
+          if [[ $code == 200 ]]; then detail=$(sub_body_ok "$body" "$i") || detail="ошибка: ${detail:-не удалось проверить ответ}"; fi
+          printf '%-18s HTTP %s, %s байт%s\n' "$i" "${code:-ошибка запроса}" "${size:-0}" "${detail:+, $detail}"
         done
         rm -f "$body"
       fi

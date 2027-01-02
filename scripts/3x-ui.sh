@@ -39,7 +39,7 @@ wait_apt_idle() {
 XUI_VERSION="v3.13.0"
 # SHA256 установщика 3X-UI этой версии: тег могут передвинуть, а хеш – нет (проверено 2026-12-25).
 XUI_INSTALL_SHA256="e49438bffd86e2dce46ea61cb612e622fb9e109cdcfc46661b20f76d9eff4238"
-KIT_VERSION="2.0.0"
+KIT_VERSION="2.0.1"
 # kit и kit-sub берём из того же релиза, что и этот скрипт, а не из меняющейся ветки main.
 KIT_RAW="https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v$KIT_VERSION"
 # Ядро Xray для панели. Версия закреплена: конфигурация KIT проверена именно с ней,
@@ -1131,7 +1131,8 @@ main() {
     ((${#WARNINGS[@]} > 3)) && wn+=("И ещё $((${#WARNINGS[@]} - 3)): kit → Проверка сервера → Быстрая проверка.")
     tips "На что обратить внимание" "${wn[@]}"
   fi
-  [[ $bad == no && $limited == no ]]
+  # Итог уже показан. Сохраняем код ошибки без повторного сообщения из trap ERR.
+  [[ $bad == no && $limited == no ]] || exit 1
 }
 
 # Официальный установщик 3X-UI закреплённой версии, сверенный по SHA256.
@@ -2119,11 +2120,12 @@ sub_links() {
   local id=$1 tries=${2:-20} raw="" i port=${SUB_INTERNAL:-$SUB_PORT} scheme=http
   [[ -z ${SUB_INTERNAL:-} && $TRUSTED == yes ]] && scheme=https
   for i in $(seq 1 "$tries"); do
-    # Настоящий адрес в Host – 3X-UI подставит его в ссылки.
-    raw=$(curl -fsSk -m 10 -A "v2rayN/7.0" -H "Host: ${LINK_HOST:-$HOST}:$SUB_PORT" "$scheme://127.0.0.1:$port$SUB_PATH$id" 2>/dev/null) && [[ -n $raw ]] && break
+    # Как в collect_links: нейтральный User-Agent, иначе панель может выбрать JSON для v2rayN.
+    raw=$(curl -fsSk -m 10 -A "3X-UI-KIT/links" -H "Host: ${LINK_HOST:-$HOST}:$SUB_PORT" "$scheme://127.0.0.1:$port$SUB_PATH$id" 2>/dev/null) && [[ -n $raw ]] && break
     raw=""; sleep 2
   done
-  if grep -q '://' <<<"$raw"; then echo "$raw"; else base64 -d <<<"$raw" 2>/dev/null || true; fi
+  if [[ $raw != *://* ]]; then raw=$(base64 -d <<<"$raw" 2>/dev/null) || return 0; fi
+  grep -E '^[a-zA-Z][a-zA-Z0-9+.-]*://.+' <<<"$raw" || true
 }
 
 # Файл настроек из копии можно читать, только если в нём нет ничего, кроме

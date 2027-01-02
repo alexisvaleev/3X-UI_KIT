@@ -58,7 +58,7 @@
 Подключитесь к серверу по SSH и выполните:
 
 ```bash
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/3x-ui.sh -o "$f"; echo "d3b992b8e32590c6809146ee6b02c5e3944e3aafcf2ada049d303f49fa104360  $f" | sha256sum -c -; bash "$f" -y)
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.1/scripts/3x-ui.sh -o "$f"; echo "0dc7e91aa9a130944049e4c24ca3a29116b189736d25921991c90ba887239c36  $f" | sha256sum -c -; bash "$f" -y)
 ```
 
 С флагом `-y` установщик использует стандартные настройки. Для ручного выбора уберите `-y`.
@@ -159,7 +159,7 @@ MTProto в режиме «всё на 443»: верный порт в ссылк
 и не занят ли порт 443 чужим сайтом (предложит отключить его автоматически):
 
 ```bash
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/kit-cascade.sh -o "$f"; echo "412f0fe757115d5000a8e0cf2777d901f5b50b2080d65d5fc11899db704a6ac9  $f" | sha256sum -c -; bash "$f")
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.1/scripts/kit-cascade.sh -o "$f"; echo "412f0fe757115d5000a8e0cf2777d901f5b50b2080d65d5fc11899db704a6ac9  $f" | sha256sum -c -; bash "$f")
 ```
 
 Или вручную. На **зарубежном** сервере:
@@ -248,7 +248,7 @@ kit version           # версии kit, панели и ядра, включе
 Сервер ставили версией 1.0? В ней команды `kit update` ещё нет, поэтому один раз:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
+curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.1/scripts/kit.sh -o /usr/local/bin/kit && chmod 755 /usr/local/bin/kit && kit update
 ```
 
 Дальше обновления будут приходить сами.

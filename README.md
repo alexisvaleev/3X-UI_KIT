@@ -7,7 +7,7 @@ Hysteria2, XHTTP и VLESS-WS — на одном порту 443, с единой
 это открытый порт и след для сканеров, поэтому зоопарк по умолчанию не ставится. Домен не обязателен.
 
 ```
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/3x-ui.sh -o "$f"; echo "d3b992b8e32590c6809146ee6b02c5e3944e3aafcf2ada049d303f49fa104360  $f" | sha256sum -c -; bash "$f" -y)
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.1/scripts/3x-ui.sh -o "$f"; echo "0dc7e91aa9a130944049e4c24ca3a29116b189736d25921991c90ba887239c36  $f" | sha256sum -c -; bash "$f" -y)
 ```
 
 Требования: Ubuntu 22.04/24.04 или Debian 12/13, root по SSH, свободные порты 80 и 443.
@@ -57,7 +57,7 @@ NAT у хостера (серый IP не сможет принимать кли
 Домены `.ru`/`.su`/`.рф` пойдут напрямую с входного сервера, всё остальное — через зарубежный IP:
 
 ```bash
-(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.0/scripts/kit-cascade.sh -o "$f"; echo "412f0fe757115d5000a8e0cf2777d901f5b50b2080d65d5fc11899db704a6ac9  $f" | sha256sum -c -; bash "$f")
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL https://raw.githubusercontent.com/alexisvaleev/3X-UI_KIT/v2.0.1/scripts/kit-cascade.sh -o "$f"; echo "412f0fe757115d5000a8e0cf2777d901f5b50b2080d65d5fc11899db704a6ac9  $f" | sha256sum -c -; bash "$f")
 ```
 
 Или вручную на самих серверах:
